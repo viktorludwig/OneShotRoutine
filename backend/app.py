@@ -11,6 +11,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -567,6 +568,7 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
         result = find_matching_pose(robot, lambda: measure_current_distance(prompt), request.threshold,
                                     should_stop=robot_stop_event.is_set)
         if result.matched:
+            result = replace(result, best_joints=tuple(robot.current_joints()))
             with reference_lock:
                 if reference_revision != revision:
                     raise HTTPException(409, "Referenzbild wurde während der Suche geändert")
@@ -606,6 +608,11 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
                 matched_search = None
                 matched_reference_revision = None
             raise HTTPException(409, "Roboter hat die gefundene Pose verlassen; erneut suchen")
+        if result.best_joints is not None and max(abs(a - b) for a, b in zip(robot.current_joints(), result.best_joints)) > 2:
+            with reference_lock:
+                matched_search = None
+                matched_reference_revision = None
+            raise HTTPException(409, "Kameraausrichtung oder Gelenkzustand haben sich verändert; erneut suchen")
         with reference_lock:
             matched_search = None
             matched_reference_revision = None

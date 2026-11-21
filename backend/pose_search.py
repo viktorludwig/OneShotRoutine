@@ -31,6 +31,7 @@ class SearchResult:
     matched: bool
     best: Trial
     trials: tuple[Trial, ...]
+    best_joints: tuple[float, ...] | None = None
 
 
 def _candidate(

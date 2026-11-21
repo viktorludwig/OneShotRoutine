@@ -15,9 +15,13 @@ class FakeRobot:
 
     def __init__(self):
         self.moves = []
+        self.joints = (0.0,) * 6
 
     def end_effector_position_m(self):
         return (0.2, 0.0, 0.1)
+
+    def current_joints(self):
+        return self.joints
 
     def move_to_position_m(self, position):
         self.moves.append(position)
@@ -121,6 +125,22 @@ class RobotApiTests(unittest.TestCase):
                 "/api/robot/search", json={"threshold": 0.1}
             )
         self.assertEqual(response.status_code, 409)
+
+    def test_changed_orientation_invalidates_match_before_replay(self):
+        fake = FakeRobot()
+        ref = {"datasetKey": "tele-test", "demoStartS": 8.67, "episodeIndex": 0, "prompt": "spray bottle"}
+        with patch.object(api, "robot", fake), patch.object(api, "reference", ref), \
+             patch.object(api, "reference_revision", 8), \
+             patch.object(api, "matched_search", None), \
+             patch.object(api, "matched_reference_revision", None), \
+             patch.object(api, "measure_current_distance", return_value=0.05), \
+             patch("backend.robot_workflow.execute_demo_segment") as replay:
+            client = TestClient(api.app)
+            self.assertEqual(client.post("/api/robot/search", json={"threshold": 0.1}).status_code, 200)
+            fake.joints = (3.0, 0, 0, 0, 0, 0)
+            response = client.post("/api/robot/execute", json={"end_s": 9.5})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(replay.call_count, 0)
 
     def test_episode_index_selects_matching_video_and_actions(self):
         with tempfile.TemporaryDirectory() as directory:
