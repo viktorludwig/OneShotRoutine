@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <world name="oneshot">
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <scene><ambient>0.7 0.7 0.7 1</ambient><background>0.8 0.8 0.8 1</background></scene>
+    <light name="sun" type="directional"><pose>0 0 2 0 0 0</pose><diffuse>0.9 0.9 0.9 1</diffuse><specular>0.1 0.1 0.1 1</specular><direction>-0.3 -0.4 -1</direction></light>
+    <model name="ground"><static>true</static><link name="ground"><collision name="collision"><geometry><plane><normal>0 0 1</normal><size>10 10</size></plane></geometry></collision><visual name="visual"><geometry><plane><normal>0 0 1</normal><size>10 10</size></plane></geometry></visual></link></model>
+    <model name="table"><static>true</static><pose>0.25 0 0.70 0 0 0</pose><link name="top"><collision name="collision"><geometry><box><size>0.8 0.8 0.04</size></box></geometry></collision><visual name="visual"><geometry><box><size>0.8 0.8 0.04</size></box></geometry><material><diffuse>0.65 0.56 0.43 1</diffuse></material></visual></link></model>
+    <model name="spray"><pose>0.26 0 0.81 0 0 0</pose><link name="body"><inertial><mass>0.25</mass><inertia><ixx>0.0006</ixx><iyy>0.0006</iyy><izz>0.0002</izz></inertia></inertial><collision name="body"><geometry><cylinder><radius>0.028</radius><length>0.18</length></cylinder></geometry></collision><visual name="body"><geometry><cylinder><radius>0.028</radius><length>0.18</length></cylinder></geometry><material><diffuse>0.9 0.1 0.1 1</diffuse></material></visual></link></model>
+  </world>
+</sdf>

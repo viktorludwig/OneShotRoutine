@@ -1,0 +1,14 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9
+opencv-python>=4.8
+numpy>=2.3,<3
+scipy>=1.14
+polars>=1.0
+httpx>=0.27,<1
+torch>=2.2
+torchvision>=0.17
+lpips>=0.1.4
+ultralytics>=8.4.0
+sam2>=1.1,<2
+git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40
