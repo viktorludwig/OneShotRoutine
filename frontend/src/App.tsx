@@ -7,11 +7,12 @@ type ObjectInfo = {
 }
 type Analysis = {
   image: string; maskOverlay: string | null; normalized: string | null; width: number; height: number
-  object: ObjectInfo | null; prompt: string; source?: string | null
-  comparison?: { scaleRatio: number; depthDirection: string; lpips: number | null; distance: number | null } | null
+  object: ObjectInfo | null; prompt: string; source?: string | null; datasetKey?: string
+  comparison?: { scaleRatio: number; depthDirection: string; lpips: number | null; distance: number | null; iou: number | null; centerDx: number; centerDy: number; centerDistance: number } | null
 }
 type DemoInfo = { name: string; fps: number; durationS: number; episodeIndex: number; totalEpisodes: number; videoStartS: number }
-type SearchResult = { matched: boolean; bestDistance: number; bestPositionM: number[]; trials: number; matchReady: boolean }
+type SearchResult = { matched: boolean; bestDistance: number; bestPositionM: number[]; bestMetrics: Analysis['comparison']; lastPhase: string; trials: number; matchReady: boolean; trialDetails?: { rollDeg: number | null; phase: string; metrics: Analysis['comparison'] }[] }
+type SearchProgress = { active: boolean; sequence: number; analysis: Analysis | null }
 
 async function readJson(response: Response) {
   const body = await response.json()
@@ -59,9 +60,15 @@ export default function App() {
   const [gazeboUrl, setGazeboUrl] = useState('http://127.0.0.1:8765')
   const [robotConnected, setRobotConnected] = useState(false)
   const [threshold, setThreshold] = useState(0.12)
+  const [minIou, setMinIou] = useState(0.9)
+  const [maxScaleError, setMaxScaleError] = useState(0.1)
+  const [radiusCm, setRadiusCm] = useState(3)
+  const [maxRollDeg, setMaxRollDeg] = useState(15)
   const [searchBusy, setSearchBusy] = useState(false)
+  const [searchMeasurementCount, setSearchMeasurementCount] = useState(0)
   const [executeBusy, setExecuteBusy] = useState(false)
   const [initialPoseBusy, setInitialPoseBusy] = useState(false)
+  const [cubeBusy, setCubeBusy] = useState(false)
   const [matchReady, setMatchReady] = useState(false)
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null)
   const [actionMessage, setActionMessage] = useState('')
@@ -90,11 +97,18 @@ export default function App() {
   const referenceEpisodeIndex = useRef<number | null>(null)
   const episodeRequestId = useRef(0)
   const requestInFlight = useRef(false)
-  const robotBusy = searchBusy || executeBusy || initialPoseBusy
+  const robotBusy = searchBusy || executeBusy || initialPoseBusy || cubeBusy
 
   useEffect(() => {
-    fetch('/api/status').then(readJson).then(status => { setCameraIndex(status.cameraIndex); setRobotConnected(status.robotConnected); setMatchReady(status.matchReady); setRobotMode(status.robotMode); setDatasetKey(status.datasetKey); setRobotPort(status.defaultFollowerPort); if (status.robotConnected && status.robotMode === 'gazebo') setCameraActive(true) }).catch(() => {})
-    fetch('/api/demo/info?episode_index=0').then(readJson).then((info: DemoInfo) => setDemoInfo(info)).catch(() => {})
+    fetch('/api/status').then(readJson).then(status => { setCameraIndex(status.cameraIndex); setRobotConnected(status.robotConnected); setMatchReady(status.matchReady); setRobotMode(status.robotMode); setDatasetKey(current => current === 'tele-test' ? status.datasetKey : current); setRobotPort(status.defaultFollowerPort); if (status.robotConnected && status.robotMode === 'gazebo') setCameraActive(true) }).catch(() => {})
+    fetch('/api/reference').then(readJson).then(async (loaded: Analysis & { demoStartS?: number; episodeIndex?: number; datasetKey?: string }) => {
+      setReference(loaded); setShowReferencePreview(true); setPrompt(loaded.prompt); setActivePrompt(loaded.prompt)
+      const key = loaded.datasetKey ?? 'tele-test'
+      if (loaded.demoStartS != null) { setDatasetKey(key); setSelectedDemoStart(loaded.demoStartS); setSelectedDemoEpisodeIndex(loaded.episodeIndex ?? 0); setReferenceTime(loaded.demoStartS) }
+      const info = await readJson(await fetch(`/api/demo/info?dataset_key=${encodeURIComponent(key)}&episode_index=${loaded.episodeIndex ?? 0}`)) as DemoInfo
+      setDemoInfo(info); setEpisodeIndex(info.episodeIndex)
+      if (loaded.demoStartS != null) { setIsDemoVideo(true); setVideoUrl(`/api/demo/video?dataset_key=${encodeURIComponent(key)}&episode_index=${info.episodeIndex}`); setVideoName(`${info.name} · Episode ${info.episodeIndex}`); setDemoEnd(key === 'ros-pai-cube' ? Math.min(6, info.durationS) : info.durationS) }
+    }).catch(() => { fetch('/api/demo/info?episode_index=0').then(readJson).then((info: DemoInfo) => setDemoInfo(info)).catch(() => {}) })
   }, [])
 
   useEffect(() => () => { if (videoUrl?.startsWith('blob:')) URL.revokeObjectURL(videoUrl) }, [videoUrl])
@@ -104,12 +118,12 @@ export default function App() {
     if (selectedDemoStart === null || selectedDemoEpisodeIndex === null || demoEnd <= selectedDemoStart) { setActionCount(null); return }
     let cancelled = false
     const timer = window.setTimeout(() => {
-      const query = new URLSearchParams({ start_s: String(selectedDemoStart), end_s: String(demoEnd), episode_index: String(selectedDemoEpisodeIndex) })
+      const query = new URLSearchParams({ start_s: String(selectedDemoStart), end_s: String(demoEnd), episode_index: String(selectedDemoEpisodeIndex), dataset_key: datasetKey })
       fetch(`/api/demo/actions?${query}`).then(readJson).then(data => { if (!cancelled) setActionCount(data.count) })
         .catch(() => { if (!cancelled) setActionCount(null) })
     }, 250)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [selectedDemoStart, selectedDemoEpisodeIndex, demoEnd])
+  }, [selectedDemoStart, selectedDemoEpisodeIndex, demoEnd, datasetKey])
 
   useEffect(() => {
     if (!cameraActive || sourceMode !== 'camera' || robotBusy) return
@@ -140,6 +154,31 @@ export default function App() {
     void poll()
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [cameraActive, sourceMode, liveSeg, sam2Enabled, activePrompt, robotBusy])
+
+  useEffect(() => {
+    if (!searchBusy) return
+    let cancelled = false
+    let timer: number | undefined
+    let sequence = 0
+    const poll = async () => {
+      try {
+        const progress = await readJson(await fetch(`/api/robot/search/progress?since=${sequence}`, { cache: 'no-store' })) as SearchProgress
+        if (cancelled) return
+        if (progress.analysis) {
+          sequence = progress.sequence
+          setSearchMeasurementCount(sequence)
+          setLive(progress.analysis)
+          setLiveError('')
+        }
+      } catch (e) {
+        if (!cancelled) setLiveError((e as Error).message)
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 350)
+      }
+    }
+    void poll()
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [searchBusy])
 
   const resetVideoTracking = () => {
     videoAutoRef.current = false
@@ -302,15 +341,19 @@ export default function App() {
     finally { setUrlBusy(false) }
   }
 
-  const loadDatasetEpisode = async (index: number, showVideo: boolean) => {
+  const loadDatasetEpisode = async (index: number, showVideo: boolean, key = datasetKey) => {
     const requestId = ++episodeRequestId.current
+    setDatasetKey(key)
+    if (key === 'gazebo-demo') { setPrompt('red cylinder'); setActivePrompt('red cylinder') }
+    if (key === 'ros-pai-cube') { setPrompt('orange cube'); setActivePrompt('orange cube') }
     setEpisodeIndex(index); setError('')
     if (showVideo) {
       setSelectedDemoStart(null); setSelectedDemoEpisodeIndex(null); setMatchReady(false)
       setReference(null); referenceDemoStart.current = null; referenceEpisodeIndex.current = null
     }
     try {
-      const info = await readJson(await fetch(`/api/demo/info?episode_index=${index}`)) as DemoInfo
+      const query = new URLSearchParams({ episode_index: String(index), dataset_key: key })
+      const info = await readJson(await fetch(`/api/demo/info?${query}`)) as DemoInfo
       if (requestId !== episodeRequestId.current) return
       setDemoInfo(info)
       if (!showVideo) return
@@ -318,10 +361,10 @@ export default function App() {
       referenceDemoStart.current = null; referenceEpisodeIndex.current = null; referenceBlob.current = null
       setShowReferencePreview(false)
       setIsDemoVideo(true)
-      setReferenceTime(index === 0 ? Math.min(8.67, info.durationS) : 0)
-      setVideoUrl(`/api/demo/video?episode_index=${index}`)
+      setReferenceTime(key === 'gazebo-demo' ? 1 : key === 'ros-pai-cube' ? 3 : index === 0 ? Math.min(8.67, info.durationS) : 0)
+      setVideoUrl(`/api/demo/video?${query}`)
       setVideoName(`${info.name} · Episode ${index}`)
-      setDemoEnd(Math.min(35, info.durationS))
+      setDemoEnd(key === 'ros-pai-cube' ? Math.min(6, info.durationS) : Math.min(35, info.durationS))
     } catch (e) { if (requestId === episodeRequestId.current) setError((e as Error).message) }
   }
 
@@ -369,11 +412,11 @@ export default function App() {
   }
 
   const searchPose = async () => {
-    setRobotError(''); setSearchResult(null); setMatchReady(false); setActionMessage(''); setSearchBusy(true)
+    setRobotError(''); setSearchResult(null); setMatchReady(false); setActionMessage(''); setSearchMeasurementCount(0); setSearchBusy(true)
     try {
       const result = await readJson(await fetch('/api/robot/search', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ threshold }),
+        body: JSON.stringify({ threshold, min_iou: minIou, max_scale_error: maxScaleError, radius_cm: radiusCm, max_roll_deg: maxRollDeg }),
       })) as SearchResult
       setSearchResult(result)
       setMatchReady(result.matchReady)
@@ -382,12 +425,22 @@ export default function App() {
   }
 
   const setSimInitialPose = async () => {
-    setRobotError(''); setInitialPoseBusy(true); setMatchReady(false)
+    setRobotError(''); setInitialPoseBusy(true); setMatchReady(false); setSearchResult(null)
     try {
-      await readJson(await fetch('/api/robot/sim/initial-pose', { method: 'POST' }))
-      setActionMessage('Gazebo-Startpose aus der Demonstration geladen')
+      const result = await readJson(await fetch('/api/robot/sim/initial-pose', { method: 'POST' })) as { cubeReset?: boolean }
+      setActionMessage(result.cubeReset ? 'Arm-Startpose geladen · Würfel auf die Pose der Gazebo-Welt zurückgesetzt' : 'Arm-Startpose geladen')
     } catch (e) { setRobotError((e as Error).message) }
     finally { setInitialPoseBusy(false) }
+  }
+
+  const randomizeCube = async () => {
+    setRobotError(''); setCubeBusy(true)
+    try {
+      const result = await readJson(await fetch('/api/robot/sim/randomize-cube', { method: 'POST' })) as { offsetXCm: number; offsetYCm: number }
+      setMatchReady(false); setSearchResult(null)
+      setActionMessage(`Würfel versetzt: X ${result.offsetXCm >= 0 ? '+' : ''}${result.offsetXCm.toFixed(1)} cm, Y ${result.offsetYCm >= 0 ? '+' : ''}${result.offsetYCm.toFixed(1)} cm · Pose erneut suchen`)
+    } catch (e) { setRobotError((e as Error).message) }
+    finally { setCubeBusy(false) }
   }
 
   const executeAction = async () => {
@@ -478,11 +531,19 @@ export default function App() {
           <small>{robotConnected ? robotMode === 'gazebo' ? 'Gazebo verbunden' : 'Follower verbunden' : 'Nicht verbunden'}</small>
         </div>
         <div className="settings-row">
-          <label htmlFor="search-threshold">Ähnlichkeitsabstand ≤</label>
+          <label htmlFor="search-threshold">LPIPS ≤</label>
           <input id="search-threshold" className="number-input" type="number" min="0.001" max="10" step="0.01" value={threshold} onChange={e => setThreshold(Number(e.target.value))} disabled={robotBusy} />
+          <label htmlFor="search-iou">Masken-IoU ≥</label>
+          <input id="search-iou" className="number-input" type="number" min="0" max="1" step="0.05" value={minIou} onChange={e => setMinIou(Number(e.target.value))} disabled={robotBusy} />
+          <label htmlFor="search-scale">Größenfehler ≤</label>
+          <input id="search-scale" className="number-input" type="number" min="0" max="1" step="0.02" value={maxScaleError} onChange={e => setMaxScaleError(Number(e.target.value))} disabled={robotBusy} />
+          <label htmlFor="search-radius">XYZ-Radius (cm)</label>
+          <input id="search-radius" className="number-input" type="number" min="0.5" max="6" step="0.5" value={radiusCm} onChange={e => setRadiusCm(Number(e.target.value))} disabled={robotBusy} />
+          <label htmlFor="search-roll">Roll ± (°)</label>
+          <input id="search-roll" className="number-input" type="number" min="0" max="30" step="1" value={maxRollDeg} onChange={e => setMaxRollDeg(Number(e.target.value))} disabled={robotBusy} />
           <label htmlFor="demo-end">Bewegung bis (s)</label>
           <input id="demo-end" className="number-input" type="number" min={selectedDemoStart ?? 0} max={demoInfo?.durationS} step="0.1" value={demoEnd} onChange={e => setDemoEnd(Number(e.target.value))} disabled={robotBusy} />
-          <small>{selectedDemoStart === null ? 'LeRobot-Frame als Referenz wählen' : `Episode ${selectedDemoEpisodeIndex ?? 0} · Start ${selectedDemoStart.toFixed(2)} s${actionCount === null ? '' : ` · ${actionCount} Aktionen`}`}</small>
+          <small>{selectedDemoStart === null ? 'Demonstrationsframe als Referenz wählen' : `Episode ${selectedDemoEpisodeIndex ?? 0} · Start ${selectedDemoStart.toFixed(2)} s${actionCount === null ? '' : ` · ${actionCount} Aktionen`}`}</small>
         </div>
         {robotError && <p className="error">{robotError}</p>}
       </section>
@@ -493,7 +554,8 @@ export default function App() {
           <div className="toolbar">
             <label className="file-button">Bilder auswählen<input type="file" accept="image/*" multiple onChange={e => chooseImages(e.target.files)} /></label>
             <label className="file-button secondary">Video auswählen<input type="file" accept="video/*" onChange={e => chooseVideo(e.target.files?.[0])} /></label>
-            {demoInfo && <><label className="episode-select">Episode <select aria-label="Episodenindex" value={episodeIndex} onChange={e => void loadDatasetEpisode(Number(e.target.value), isDemoVideo)} disabled={robotBusy}>{Array.from({ length: demoInfo.totalEpisodes }, (_, index) => <option key={index} value={index}>{index}</option>)}</select></label><button className="ghost" onClick={() => void loadDatasetEpisode(episodeIndex, true)} disabled={robotBusy || demoInfo.episodeIndex !== episodeIndex}>LeRobot-Video laden</button></>}
+            <label className="episode-select">Datensatz <select aria-label="Datensatz" value={datasetKey} onChange={e => void loadDatasetEpisode(0, true, e.target.value)} disabled={robotBusy}><option value="tele-test">tele-test</option><option value="gazebo-demo">Gazebo-Aktionsdemo</option><option value="ros-pai-cube">ROS PAI · Würfel (Wrist)</option></select></label>
+            {demoInfo && <><label className="episode-select">Episode <select aria-label="Episodenindex" value={episodeIndex} onChange={e => void loadDatasetEpisode(Number(e.target.value), isDemoVideo)} disabled={robotBusy}>{Array.from({ length: demoInfo.totalEpisodes }, (_, index) => <option key={index} value={index}>{index}</option>)}</select></label><button className="ghost" onClick={() => void loadDatasetEpisode(episodeIndex, true)} disabled={robotBusy || demoInfo.episodeIndex !== episodeIndex}>Demo-Video laden</button></>}
           </div>
           <div className="video-url-row"><label htmlFor="training-video-url">Video-URL</label><input id="training-video-url" type="url" value={videoUrlInput} onChange={e => setVideoUrlInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void openVideoUrl() }} placeholder="https://…/video.mp4" disabled={urlBusy} /><button onClick={() => void openVideoUrl()} disabled={urlBusy}>{urlBusy ? 'Lade Video …' : 'URL öffnen'}</button></div>
           {images.length > 0 && <div className="source-row"><span>{images.length} Trainingsbilder</span><select value={selectedImage} onChange={e => { const i = Number(e.target.value); setSelectedImage(i); void submitReference(images[i], refSeg) }}>{images.map((file, i) => <option key={`${file.name}-${i}`} value={i}>{i + 1}. {file.name}</option>)}</select></div>}
@@ -520,19 +582,25 @@ export default function App() {
           <div className="toolbar"><label className="switch-label"><input type="checkbox" checked={sam2Enabled} onChange={e => { setSam2Enabled(e.target.checked); setLive(null); if (sourceMode === 'video') resetVideoTracking(); else void fetch('/api/tracking/reset', { method: 'POST' }) }} /><span className="switch" />SAM 2.1 Tiny · 1 Frame/s</label></div>
           <div className="live-stage">
             <div className="live-media">
-              <div className="frame">{sourceMode === 'video' ? liveVideoUrl ? <div className="video-frame"><video ref={liveVideoRef} src={liveVideoUrl} controls playsInline preload="metadata" onSeeking={() => { if (!programmaticSeekRef.current) resetVideoTracking() }} onPlay={() => resetVideoTracking()} /><img className="mask-overlay" src={live?.maskOverlay ?? ''} alt="" style={{ display: live?.maskOverlay ? 'block' : 'none' }} /></div> : <div className="placeholder"><div className="placeholder-icon">▧</div><strong>Kein Testvideo</strong><span>Video auswählen und zum Startzeitpunkt springen.</span></div> : live ? <img src={live.image} alt="Livebild der SO-101 Kamera" /> : <div className="placeholder"><div className="placeholder-icon">◉</div><strong>Kein Kamerabild</strong><span>Kameraindex wählen und verbinden.</span></div>}{videoBusy && <div className="loading">SAM 2 verarbeitet den Frame …</div>}</div>
+              <div className="frame">{sourceMode === 'video' ? liveVideoUrl ? <div className="video-frame"><video ref={liveVideoRef} src={liveVideoUrl} controls playsInline preload="metadata" onSeeking={() => { if (!programmaticSeekRef.current) resetVideoTracking() }} onPlay={() => resetVideoTracking()} /><img className="mask-overlay" src={live?.maskOverlay ?? ''} alt="" style={{ display: live?.maskOverlay ? 'block' : 'none' }} /></div> : <div className="placeholder"><div className="placeholder-icon">▧</div><strong>Kein Testvideo</strong><span>Video auswählen und zum Startzeitpunkt springen.</span></div> : cameraActive ? <div className="camera-pair"><div className="camera-view"><span>Live · alle Frames</span><img src="/api/live-stream" alt="Livebild der SO-101 Kamera" /></div><div className="camera-view"><span>{liveSeg ? 'Segmentierung · verarbeiteter Frame' : 'Verarbeiteter Frame'}</span>{live ? <img src={live.image} alt="Kameraframe mit zugehöriger Analyse" /> : <div className="camera-view-empty">Warte auf Analyse …</div>}</div></div> : <div className="placeholder"><div className="placeholder-icon">◉</div><strong>Kein Kamerabild</strong><span>Kameraindex wählen und verbinden.</span></div>}{videoBusy && <div className="loading">SAM 2 verarbeitet den Frame …</div>}</div>
               <div className="image-comparison">
+                {searchBusy && <div><span>Suchmessung</span><strong>{searchMeasurementCount || '…'}</strong><small>Bild und Werte der letzten Suchmessung</small></div>}
+                <div><span>Masken-IoU · Bildposition</span><strong>{comparison?.iou == null ? '—' : `${(100 * comparison.iou).toFixed(1)} %`}</strong><small>Treffer ab {(100 * minIou).toFixed(0)} %</small></div>
+                <div><span>Schwerpunktdistanz</span><strong>{comparison == null ? '—' : `${(100 * comparison.centerDistance).toFixed(1)} %`}</strong><small>{comparison ? `Δx ${(100 * comparison.centerDx).toFixed(1)} %, Δy ${(100 * comparison.centerDy).toFixed(1)} % · Treffer ≤ 2,0 %` : 'Live / Referenz'}</small></div>
                 <div><span>LPIPS · Perspektive</span><strong>{comparison?.lpips == null ? '—' : comparison.lpips.toFixed(4)}</strong><small>kleiner = ähnlicher</small></div>
                 <div><span>Größenähnlichkeit</span><strong>{sizeSimilarity == null ? '—' : `${sizeSimilarity.toFixed(1)} %`}</strong><small>{comparison ? `${comparison.scaleRatio.toFixed(3)}× · Kamera ${comparison.depthDirection}` : 'Live / Referenz'}</small></div>
                 <div><span>Suchabstand</span><strong>{comparison?.distance == null ? '—' : comparison.distance.toFixed(4)}</strong><small>LPIPS + Größenfehler</small></div>
               </div>
             </div>
             <aside className="action-rail" aria-label="Roboteraktionen">
-              {robotMode === 'gazebo' && <button className="ghost" onClick={() => void setSimInitialPose()} disabled={!robotConnected || selectedDemoStart === null || robotBusy}>{initialPoseBusy ? 'Lade Startpose …' : 'Startpose laden'}</button>}
-              <button onClick={() => void searchPose()} disabled={!robotConnected || !cameraActive || sourceMode !== 'camera' || selectedDemoStart === null || robotBusy}>{searchBusy ? 'Suche läuft …' : 'Pose suchen'}</button>
-              <button onClick={() => void executeAction()} disabled={!robotConnected || !matchReady || selectedDemoStart === null || demoEnd <= selectedDemoStart || robotBusy}>{executeBusy ? 'Aktion läuft …' : 'Aktion ausführen'}</button>
+              {robotMode === 'gazebo' && <button className="ghost" onClick={() => void setSimInitialPose()} disabled={!robotConnected || selectedDemoStart === null || robotBusy}>{initialPoseBusy ? 'Lade Startposition …' : datasetKey === 'ros-pai-cube' ? 'Arm und Würfel zurücksetzen' : 'Arm-Startpose laden'}</button>}
+              {robotMode === 'gazebo' && datasetKey === 'ros-pai-cube' && <button className="ghost" onClick={() => void randomizeCube()} disabled={!robotConnected || reference?.datasetKey !== 'ros-pai-cube' || robotBusy}>{cubeBusy ? 'Versetze Würfel …' : 'Würfel zufällig versetzen'}</button>}
+              <button onClick={() => void searchPose()} disabled={!robotConnected || !cameraActive || sourceMode !== 'camera' || !reference?.object || robotBusy}>{searchBusy ? 'Suche läuft …' : 'Pose suchen'}</button>
+              <button onClick={() => void executeAction()} disabled={!robotConnected || !matchReady || selectedDemoStart === null || demoEnd <= selectedDemoStart || (['gazebo-demo', 'ros-pai-cube'].includes(datasetKey) && robotMode !== 'gazebo') || robotBusy}>{executeBusy ? 'Aktion läuft …' : 'Aktion ausführen'}</button>
+              {reference?.object && selectedDemoStart === null && <small>Externe Referenz: Posensuche möglich; Aktion nur mit Demonstrationsdaten.</small>}
               {robotBusy && <button className="ghost" onClick={() => void stopRobotTask()}>Stoppen</button>}
-              {searchResult && <p className="action-state">{searchResult.matched ? `Pose gefunden · Abstand ${searchResult.bestDistance.toFixed(4)}` : `Kein Treffer nach ${searchResult.trials} Versuchen · bester Abstand ${searchResult.bestDistance.toFixed(4)}`}</p>}
+              {searchResult && <p className="action-state">{searchResult.matched ? `Pose gefunden · IoU ${searchResult.bestMetrics?.iou?.toFixed(2) ?? '—'} · LPIPS ${searchResult.bestMetrics?.lpips?.toFixed(3) ?? '—'}` : `Kein Treffer nach ${searchResult.trials} Versuchen · bester Suchwert ${searchResult.bestDistance.toFixed(4)}`}</p>}
+              {searchResult?.trialDetails?.some(trial => trial.rollDeg !== null) && <small>Roll-Proben: {searchResult.trialDetails.filter(trial => trial.rollDeg !== null).map(trial => `${trial.rollDeg!.toFixed(1)}°`).join(', ')}</small>}
               {actionMessage && <p className="action-state">{actionMessage}</p>}
             </aside>
           </div>

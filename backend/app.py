@@ -9,7 +9,8 @@ import os
 import threading
 import time
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -19,7 +20,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.sam2_tracking import Sam2Tracker
@@ -32,6 +33,10 @@ CACHE_DIR = Path(__file__).resolve().parents[1] / ".model-cache"
 VIDEO_CACHE_DIR = CACHE_DIR / "url-videos"
 DATASET_DIR = Path(os.getenv("LEROBOT_DATASET_DIR", Path(__file__).resolve().parents[1] / "tele-test/test1_20261112_020002"))
 DATASET_KEY = os.getenv("LEROBOT_DATASET_KEY", "tele-test")
+SIM_DATASET_KEY = "gazebo-demo"
+SIM_DATASET_DIR = Path(__file__).resolve().parents[1] / "examples/gazebo_action_demo"
+PAI_CUBE_DATASET_KEY = "ros-pai-cube"
+PAI_CUBE_DATASET_DIR = Path(__file__).resolve().parents[1] / "examples/ros_pai_cube"
 CACHE_DIR.mkdir(exist_ok=True)
 os.environ.setdefault("TORCH_HOME", str(CACHE_DIR / "torch"))
 os.environ.setdefault("YOLO_CONFIG_DIR", str(CACHE_DIR / "ultralytics"))
@@ -183,6 +188,8 @@ lpips_lock = threading.Lock()
 robot = SO101Bridge()
 robot_task_lock = threading.Lock()
 robot_stop_event = threading.Event()
+search_progress_lock = threading.Lock()
+search_progress: dict[str, Any] = {"active": False, "sequence": 0, "analysis": None}
 
 
 @asynccontextmanager
@@ -216,10 +223,45 @@ class RobotConnection(BaseModel):
 
 class SearchRequest(BaseModel):
     threshold: float = Field(gt=0, le=10)
+    min_iou: float = Field(default=0.9, ge=0, le=1)
+    max_scale_error: float = Field(default=0.1, ge=0, le=1)
+    radius_cm: float = Field(default=3.0, ge=0.5, le=6.0)
+    max_roll_deg: float = Field(default=15.0, ge=0, le=30.0)
 
 
 class ExecuteRequest(BaseModel):
     end_s: float = Field(gt=0, le=3600)
+
+
+def reset_gazebo_cube() -> None:
+    request = Request(camera.gazebo_url + "/reset-cube", data=b"{}", method="POST")
+    try:
+        with urlopen(request, timeout=30) as response:
+            if not json.load(response).get("ok"):
+                raise RuntimeError("Gazebo hat den Würfel nicht zurückgesetzt")
+    except HTTPError as exc:
+        try:
+            detail = json.load(exc).get("error", str(exc))
+        except (ValueError, OSError):
+            detail = str(exc)
+        raise RuntimeError(f"Würfel-Reset in Gazebo fehlgeschlagen: {detail}") from exc
+    except (URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Würfel-Reset in Gazebo fehlgeschlagen: {exc}") from exc
+
+
+def randomize_gazebo_cube() -> dict[str, float]:
+    request = Request(camera.gazebo_url + "/randomize-cube", data=b"{}", method="POST")
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        try:
+            detail = json.load(exc).get("error", str(exc))
+        except (ValueError, OSError):
+            detail = str(exc)
+        raise RuntimeError(f"Würfelversatz in Gazebo fehlgeschlagen: {detail}") from exc
+    except (URLError, TimeoutError) as exc:
+        raise RuntimeError(f"Würfelversatz in Gazebo fehlgeschlagen: {exc}") from exc
 
 
 class VideoUrlRequest(BaseModel):
@@ -258,7 +300,17 @@ def gazebo_spray_mask(frame: np.ndarray) -> np.ndarray | None:
     return np.where(labels == selected, 255, 0).astype(np.uint8)
 
 
+def prepare_live_frame(frame: np.ndarray) -> np.ndarray:
+    """Apply the same wrist resize used when the ROS PAI episode was recorded."""
+    with reference_lock:
+        use_pai_resize = reference is not None and reference.get("datasetKey") == PAI_CUBE_DATASET_KEY
+    if use_pai_resize and camera.source == "gazebo":
+        return cv2.resize(frame, (480, 480), interpolation=cv2.INTER_AREA)
+    return frame
+
+
 def analyze_camera_frame(frame: np.ndarray, enabled: bool, prompt: str) -> dict[str, Any]:
+    frame = prepare_live_frame(frame)
     if enabled and camera.source == "gazebo":
         return analyze(frame, True, prompt, gazebo_spray_mask(frame), None, "Gazebo · Rotmaske")
     return analyze(frame, enabled, prompt)
@@ -315,6 +367,7 @@ def analyze(
         "centerY": round(float(ys.mean()), 1),
         "confidence": confidence,
     }
+    result["_mask_array"] = mask.copy()
 
     # Isotropic scaling removes size while retaining contour, texture and viewpoint.
     crop = frame[y0:y1, x0:x1].copy()
@@ -356,6 +409,14 @@ def public(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if not key.startswith("_")}
 
 
+@app.get("/api/reference")
+def current_reference() -> dict[str, Any]:
+    with reference_lock:
+        if reference is None:
+            raise HTTPException(404, "Kein Referenzbild gewählt")
+        return public(reference)
+
+
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     with reference_lock:
@@ -384,10 +445,21 @@ def serve_video_url(video_id: str) -> FileResponse:
     return FileResponse(path, media_type=VIDEO_TYPES[path.suffix])
 
 
-def demo_metadata(episode_index: int = 0) -> dict[str, Any]:
+def demo_dataset_dir(dataset_key: str) -> Path:
+    if dataset_key == DATASET_KEY:
+        return DATASET_DIR
+    if dataset_key == SIM_DATASET_KEY and SIM_DATASET_DIR.is_dir():
+        return SIM_DATASET_DIR
+    if dataset_key == PAI_CUBE_DATASET_KEY and PAI_CUBE_DATASET_DIR.is_dir():
+        return PAI_CUBE_DATASET_DIR
+    raise HTTPException(422, "Unbekannter Demonstrationsdatensatz")
+
+
+def demo_metadata(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
     import polars as pl
 
-    info_path = DATASET_DIR / "meta/info.json"
+    dataset_dir = demo_dataset_dir(dataset_key)
+    info_path = dataset_dir / "meta/info.json"
     if not info_path.is_file():
         raise HTTPException(404, "LeRobot-Metadaten fehlen")
     info = json.loads(info_path.read_text())
@@ -401,7 +473,7 @@ def demo_metadata(episode_index: int = 0) -> dict[str, Any]:
         "videos/observation.images.wrist/to_timestamp",
     ]
     row = None
-    for path in sorted((DATASET_DIR / "meta/episodes").glob("chunk-*/file-*.parquet")):
+    for path in sorted((dataset_dir / "meta/episodes").glob("chunk-*/file-*.parquet")):
         matches = pl.read_parquet(path, columns=columns).filter(pl.col("episode_index") == episode_index)
         if not matches.is_empty():
             row = matches.row(0, named=True)
@@ -409,36 +481,36 @@ def demo_metadata(episode_index: int = 0) -> dict[str, Any]:
     if row is None:
         raise HTTPException(404, "Episode wurde in den LeRobot-Metadaten nicht gefunden")
     prefix = "videos/observation.images.wrist/"
-    video_path = DATASET_DIR / info["video_path"].format(
+    video_path = dataset_dir / info["video_path"].format(
         video_key="observation.images.wrist",
         chunk_index=row[prefix + "chunk_index"],
         file_index=row[prefix + "file_index"],
     )
     if not video_path.is_file():
         raise HTTPException(404, "LeRobot-Video für diese Episode fehlt")
-    return {"name": DATASET_DIR.name, "fps": info["fps"],
+    return {"name": dataset_dir.name, "fps": info["fps"],
             "episodeIndex": episode_index, "totalEpisodes": info["total_episodes"],
             "durationS": row["length"] / info["fps"],
             "videoStartS": row[prefix + "from_timestamp"], "videoPath": video_path}
 
 
 @app.get("/api/demo/info")
-def demo_info(episode_index: int = 0) -> dict[str, Any]:
-    info = demo_metadata(episode_index)
+def demo_info(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
+    info = demo_metadata(episode_index, dataset_key)
     return {key: value for key, value in info.items() if key != "videoPath"}
 
 
 @app.get("/api/demo/video")
-def demo_video(episode_index: int = 0) -> FileResponse:
-    return FileResponse(demo_metadata(episode_index)["videoPath"], media_type="video/mp4")
+def demo_video(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> FileResponse:
+    return FileResponse(demo_metadata(episode_index, dataset_key)["videoPath"], media_type="video/mp4")
 
 
 @app.get("/api/demo/actions")
-def demo_actions(start_s: float, end_s: float, episode_index: int = 0) -> dict[str, Any]:
-    if not 0 <= start_s < end_s <= demo_metadata(episode_index)["durationS"]:
+def demo_actions(start_s: float, end_s: float, episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
+    if not 0 <= start_s < end_s <= demo_metadata(episode_index, dataset_key)["durationS"]:
         raise HTTPException(422, "Ungültiges Demonstrationsintervall")
     try:
-        actions = load_demo_actions(DATASET_DIR, start_s, end_s, episode_index)
+        actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s, end_s, episode_index)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"count": len(actions), "firstS": actions[0].timestamp_s,
@@ -517,15 +589,19 @@ def set_sim_initial_pose() -> dict[str, Any]:
             ref = reference
             matched_search = None
             matched_reference_revision = None
-        if ref is None or ref.get("datasetKey") != DATASET_KEY or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Zuerst einen LeRobot-Trainingsframe übernehmen")
+        if ref is None or ref.get("datasetKey") not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or ref.get("demoStartS") is None:
+            raise HTTPException(409, "Zuerst einen Demonstrationsframe übernehmen")
         start_s = float(ref["demoStartS"])
         episode = int(ref.get("episodeIndex", 0))
-        actions = load_demo_actions(DATASET_DIR, start_s, min(start_s + 0.1, demo_metadata(episode)["durationS"]), episode)
+        dataset_key = ref["datasetKey"]
+        robot.configure_gazebo_profile("ros-pai-cube" if dataset_key == PAI_CUBE_DATASET_KEY else "default")
+        actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
+                                    min(start_s + 0.1, demo_metadata(episode, dataset_key)["durationS"]), episode)
         if not actions:
             raise HTTPException(422, "Keine Gelenkposition am Referenzzeitpunkt gefunden")
-        target = actions[0].observed_joints
-        origin = robot.current_joints()
+        from backend.robot_workflow import reference_joint_targets
+        target = reference_joint_targets(actions[0].observed_joints)
+        origin = robot.sync_command_state()
         steps = max(1, math.ceil(max(abs(a - b) for a, b in zip(origin, target)) / 7.0))
         robot_stop_event.clear()
         for index in range(1, steps + 1):
@@ -534,14 +610,46 @@ def set_sim_initial_pose() -> dict[str, Any]:
             robot.send_action(tuple(a + (b - a) * index / steps for a, b in zip(origin, target)))
             time.sleep(0.2)
         deadline = time.monotonic() + 4
+        stable_reads = 0
         while time.monotonic() < deadline:
-            if max(abs(a - b) for a, b in zip(robot.current_joints(), target)) <= 5:
-                return {"joints": list(target)}
+            if max(abs(a - b) for a, b in zip(robot.current_joints(), target)) <= 1:
+                stable_reads += 1
+            else:
+                stable_reads = 0
+            if stable_reads >= 3:
+                cube_reset = dataset_key == PAI_CUBE_DATASET_KEY
+                if cube_reset:
+                    reset_gazebo_cube()
+                return {"joints": list(target), "cubeReset": cube_reset}
             time.sleep(0.1)
         raise HTTPException(422, "Gazebo erreichte die Startpose nicht")
     except HTTPException:
         raise
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    finally:
+        robot_task_lock.release()
+
+
+@app.post("/api/robot/sim/randomize-cube")
+def randomize_sim_cube() -> dict[str, float]:
+    global matched_search, matched_reference_revision
+    if not robot_task_lock.acquire(blocking=False):
+        raise HTTPException(409, "Roboter führt bereits eine Aufgabe aus")
+    try:
+        if not robot.connected or robot.mode != "gazebo":
+            raise HTTPException(409, "Zuerst Gazebo verbinden")
+        with reference_lock:
+            if reference is None or reference.get("datasetKey") != PAI_CUBE_DATASET_KEY:
+                raise HTTPException(409, "Zuerst einen ROS-PAI-Würfelframe übernehmen")
+        result = randomize_gazebo_cube()
+        with reference_lock:
+            matched_search = None
+            matched_reference_revision = None
+        return result
+    except HTTPException:
+        raise
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:
         robot_task_lock.release()
@@ -553,19 +661,37 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
     if not robot_task_lock.acquire(blocking=False):
         raise HTTPException(409, "Roboter führt bereits eine Aufgabe aus")
     try:
+        with search_progress_lock:
+            search_progress.update(active=True, sequence=0, analysis=None)
         robot_stop_event.clear()
         with reference_lock:
             ref = reference
             revision = reference_revision
             matched_search = None
             matched_reference_revision = None
-        if ref is None or ref.get("datasetKey") != DATASET_KEY or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Zuerst einen Frame aus dem LeRobot-Trainingsvideo übernehmen")
+        if ref is None or ref.get("object") is None or ref.get("_mask_array") is None:
+            raise HTTPException(409, "Zuerst ein segmentiertes Referenzbild übernehmen")
         if not robot.connected:
             raise HTTPException(409, "SO-101 zuerst verbinden")
+        dataset_key = ref.get("datasetKey")
+        if robot.mode == "gazebo":
+            robot.configure_gazebo_profile("ros-pai-cube" if dataset_key == PAI_CUBE_DATASET_KEY else "default")
+        robot.sync_command_state()
         prompt = ref["prompt"]
-        from backend.robot_workflow import find_matching_pose
-        result = find_matching_pose(robot, lambda: measure_current_distance(prompt), request.threshold,
+        from backend.robot_workflow import align_reference_roll_opening, find_matching_pose
+        if dataset_key in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and ref.get("demoStartS") is not None:
+            start_s = float(ref["demoStartS"])
+            episode = int(ref.get("episodeIndex", 0))
+            actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
+                                        min(start_s + 0.1, demo_metadata(episode, dataset_key)["durationS"]), episode)
+            align_reference_roll_opening(
+                robot, actions[0].observed_joints,
+                gazebo_gripper_degrees=False,
+                should_stop=robot_stop_event.is_set,
+            )
+        result = find_matching_pose(robot, lambda: measure_current_visual(prompt), request.threshold,
+                                    min_iou=request.min_iou, max_scale_error=request.max_scale_error,
+                                    radius_m=request.radius_cm / 100, max_roll_deg=request.max_roll_deg,
                                     should_stop=robot_stop_event.is_set)
         if result.matched:
             result = replace(result, best_joints=tuple(robot.current_joints()))
@@ -575,14 +701,27 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
                 matched_search = result
                 matched_reference_revision = revision
         return {"matched": result.matched, "bestDistance": result.best.distance,
+                "bestMetrics": result.best.metrics, "lastPhase": result.trials[-1].phase,
                 "bestPositionM": result.best.position_m, "trials": len(result.trials),
+                "trialDetails": [{"positionM": trial.position_m, "score": trial.distance,
+                                  "phase": trial.phase, "rollDeg": trial.roll_deg,
+                                  "metrics": trial.metrics} for trial in result.trials],
                 "matchReady": result.matched}
     except HTTPException:
         raise
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:
+        with search_progress_lock:
+            search_progress["active"] = False
         robot_task_lock.release()
+
+
+@app.get("/api/robot/search/progress")
+def get_search_progress(since: int = 0) -> dict[str, Any]:
+    with search_progress_lock:
+        return {"active": search_progress["active"], "sequence": search_progress["sequence"],
+                "analysis": search_progress["analysis"] if search_progress["active"] and search_progress["sequence"] > since else None}
 
 
 @app.post("/api/robot/execute")
@@ -595,11 +734,14 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
             ref = reference
             result = matched_search
             valid_match = result is not None and matched_reference_revision == reference_revision
-        if not valid_match or ref is None or ref.get("datasetKey") != DATASET_KEY:
-            raise HTTPException(409, "Zuerst eine passende Pose suchen")
+        if not valid_match or ref is None or ref.get("datasetKey") not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or ref.get("demoStartS") is None:
+            raise HTTPException(409, "Für die Aktionsausführung einen LeRobot-Demonstrationsframe wählen und eine passende Pose suchen")
+        dataset_key = ref["datasetKey"]
+        if dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and getattr(robot, "mode", "hardware") != "gazebo":
+            raise HTTPException(409, "Gazebo-Demonstration darf nur im Gazebo-Modus ausgeführt werden")
         start_s = float(ref["demoStartS"])
         episode_index = int(ref.get("episodeIndex", 0))
-        if request.end_s <= start_s or request.end_s > demo_metadata(episode_index)["durationS"]:
+        if request.end_s <= start_s or request.end_s > demo_metadata(episode_index, dataset_key)["durationS"]:
             raise HTTPException(422, "Endzeit muss nach dem Referenzframe und innerhalb des Videos liegen")
         if not robot.connected:
             raise HTTPException(409, "SO-101 zuerst verbinden")
@@ -613,14 +755,19 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
                 matched_search = None
                 matched_reference_revision = None
             raise HTTPException(409, "Kameraausrichtung oder Gelenkzustand haben sich verändert; erneut suchen")
-        with reference_lock:
-            matched_search = None
-            matched_reference_revision = None
+        def consume_match() -> None:
+            global matched_search, matched_reference_revision
+            with reference_lock:
+                matched_search = None
+                matched_reference_revision = None
         robot_stop_event.clear()
         from backend.robot_workflow import execute_demo_segment
-        sent = execute_demo_segment(robot, result, DATASET_DIR, start_s, request.end_s,
+        sent = execute_demo_segment(robot, result, demo_dataset_dir(dataset_key), start_s, request.end_s,
                                     episode_index=episode_index,
-                                    should_stop=robot_stop_event.is_set)
+                                    settle_grip=(dataset_key == PAI_CUBE_DATASET_KEY and robot.mode == "gazebo"),
+                                    should_stop=robot_stop_event.is_set,
+                                    on_preflight_complete=consume_match)
+        consume_match()
         return {"actionsSent": sent}
     except HTTPException:
         raise
@@ -694,11 +841,14 @@ async def set_reference(
     prompt = prompt.strip()
     if not prompt or len(prompt) > 100:
         raise HTTPException(422, "Objektbeschreibung muss 1 bis 100 Zeichen lang sein")
-    result = analyze(frame, segment, prompt)
+    if dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and segment:
+        result = analyze(frame, True, prompt, gazebo_spray_mask(frame), None, "Gazebo · Rotmaske")
+    else:
+        result = analyze(frame, segment, prompt)
     if dataset_key is not None:
-        if dataset_key != DATASET_KEY or demo_start_s is None or not segment or result["object"] is None:
-            raise HTTPException(422, "Demonstrationsframe muss aus dem LeRobot-Video stammen und segmentiert sein")
-        if not 0 <= demo_start_s < demo_metadata(episode_index)["durationS"]:
+        if dataset_key not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or demo_start_s is None or not segment or result["object"] is None:
+            raise HTTPException(422, "Demonstrationsframe muss aus einem unterstützten Video stammen und segmentiert sein")
+        if not 0 <= demo_start_s < demo_metadata(episode_index, dataset_key)["durationS"]:
             raise HTTPException(422, "Demonstrationszeit liegt außerhalb des Videos")
         result["datasetKey"] = dataset_key
         result["demoStartS"] = demo_start_s
@@ -711,6 +861,31 @@ async def set_reference(
         matched_search = None
         matched_reference_revision = None
     return public(result)
+
+
+def camera_mjpeg_frames():
+    """Send fresh camera frames independently of segmentation and robot tasks."""
+    while True:
+        started = time.monotonic()
+        try:
+            frame = prepare_live_frame(camera.frame())
+        except HTTPException:
+            return
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            return
+        payload = jpeg.tobytes()
+        yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+               + str(len(payload)).encode() + b"\r\n\r\n" + payload + b"\r\n")
+        remaining = 1 / 30 - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+@app.get("/api/live-stream")
+def live_stream() -> StreamingResponse:
+    return StreamingResponse(camera_mjpeg_frames(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/live-frame")
@@ -728,7 +903,7 @@ def live_frame(segment: bool = True, prompt: str = "spray bottle", sam2: bool = 
                 tracking_prompt = prompt
             if tracking_result is not None and now - tracking_time < 1.0:
                 return public(tracking_result)
-            frame = camera.frame()
+            frame = prepare_live_frame(camera.frame())
             if sam2_tracker.state is None:
                 mask, confidence = (gazebo_spray_mask(frame), None) if camera.source == "gazebo" else segmenter.mask(frame, prompt)
                 if mask is not None:
@@ -818,13 +993,23 @@ def add_comparison(result: dict[str, Any], prompt: str) -> None:
         ref = reference
     result["comparison"] = None
     if ref and ref["prompt"] == prompt and ref["object"] and result["object"]:
-        ref_obj, live_obj = ref["object"], result["object"]
         result["comparison"] = comparison_metrics(ref, result)
 
 
 def comparison_metrics(ref: dict[str, Any], live: dict[str, Any], size_weight: float = 0.2) -> dict[str, Any]:
     """Use one formula for the displayed and searched visual distance."""
-    scale_ratio = math.sqrt(live["object"]["areaPx"] / ref["object"]["areaPx"])
+    live_fraction = live["object"]["areaPx"] / (live["width"] * live["height"])
+    ref_fraction = ref["object"]["areaPx"] / (ref["width"] * ref["height"])
+    scale_ratio = math.sqrt(live_fraction / ref_fraction)
+    center_dx = live["object"]["centerX"] / live["width"] - ref["object"]["centerX"] / ref["width"]
+    center_dy = live["object"]["centerY"] / live["height"] - ref["object"]["centerY"] / ref["height"]
+    iou = None
+    if ref.get("_mask_array") is not None and live.get("_mask_array") is not None:
+        ref_mask = ref["_mask_array"] > 0
+        live_mask = cv2.resize(live["_mask_array"], (ref_mask.shape[1], ref_mask.shape[0]),
+                               interpolation=cv2.INTER_NEAREST) > 0
+        union = np.count_nonzero(ref_mask | live_mask)
+        iou = float(np.count_nonzero(ref_mask & live_mask) / union) if union else 0.0
     lpips = None
     distance = None
     if ref.get("_normalized_array") is not None and live.get("_normalized_array") is not None:
@@ -833,6 +1018,10 @@ def comparison_metrics(ref: dict[str, Any], live: dict[str, Any], size_weight: f
     return {
         "scaleRatio": round(scale_ratio, 3),
         "depthDirection": "zurück" if scale_ratio > 1.03 else "näher" if scale_ratio < 0.97 else "passend",
+        "iou": round(iou, 4) if iou is not None else None,
+        "centerDx": round(center_dx, 4),
+        "centerDy": round(center_dy, 4),
+        "centerDistance": round(math.hypot(center_dx, center_dy), 4),
         "lpips": lpips,
         "distance": round(distance, 4) if distance is not None else None,
     }
@@ -854,3 +1043,21 @@ def measure_current_distance(prompt: str = "spray bottle", size_weight: float = 
     if result.get("_normalized_array") is None:
         raise ValueError("Objekt im aktuellen Kamerabild nicht segmentiert")
     return comparison_metrics(ref, result, size_weight)["distance"]
+
+
+def measure_current_visual(prompt: str = "spray bottle") -> dict[str, Any]:
+    """Acquire a fresh segmented camera frame for the multi-criterion search."""
+    with reference_lock:
+        ref = reference
+    if ref is None or ref["prompt"] != prompt or ref.get("_mask_array") is None:
+        raise ValueError("Zuerst ein segmentiertes Referenzbild mit demselben Objektprompt wählen")
+    result = analyze_camera_frame(camera.frame(), True, prompt)
+    if result.get("_mask_array") is None:
+        raise ValueError("Objekt im aktuellen Kamerabild nicht segmentiert")
+    metrics = comparison_metrics(ref, result)
+    result["comparison"] = metrics
+    with search_progress_lock:
+        if search_progress["active"]:
+            search_progress["sequence"] += 1
+            search_progress["analysis"] = public(result)
+    return metrics

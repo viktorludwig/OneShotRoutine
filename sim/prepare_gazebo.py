@@ -33,7 +33,13 @@ def prepare(source: Path, target: Path) -> None:
     camera_joint = ET.SubElement(robot, "joint", {"name": "wrist_camera_joint", "type": "fixed"})
     ET.SubElement(camera_joint, "parent", {"link": "wrist_link"})
     ET.SubElement(camera_joint, "child", {"link": "wrist_camera_link"})
-    ET.SubElement(camera_joint, "origin", {"xyz": "0 -0.04 0.025", "rpy": "0 0 0"})
+    # Based on the measured wrist_link -> optical-frame transform from
+    # dhruvilmahidhariya/so101_ros2. Gazebo cameras look along +X, so convert
+    # the ROS optical frame (+Z forward) into a Gazebo camera-link rotation.
+    ET.SubElement(camera_joint, "origin", {
+        "xyz": "-0.050360 -0.045513 0.018273",
+        "rpy": "1.604935 -0.017795 -1.422473",
+    })
     gazebo_camera = ET.SubElement(robot, "gazebo", {"reference": "wrist_camera_link"})
     sensor = ET.SubElement(gazebo_camera, "sensor", {"name": "wrist_camera", "type": "camera"})
     for key, value in (("always_on", "1"), ("update_rate", "10"),
@@ -44,7 +50,7 @@ def prepare(source: Path, target: Path) -> None:
     ET.SubElement(image, "width").text = "640"
     ET.SubElement(image, "height").text = "480"
     ET.SubElement(image, "format").text = "R8G8B8"
-    ET.SubElement(camera, "horizontal_fov").text = "1.047"
+    ET.SubElement(camera, "horizontal_fov").text = "1.35"
     clip = ET.SubElement(camera, "clip")
     ET.SubElement(clip, "near").text = "0.02"
     ET.SubElement(clip, "far").text = "5"
@@ -56,7 +62,9 @@ def prepare(source: Path, target: Path) -> None:
         joint = ET.SubElement(control, "joint", {"name": name})
         ET.SubElement(joint, "command_interface", {"name": "position"})
         state = ET.SubElement(joint, "state_interface", {"name": "position"})
-        ET.SubElement(state, "param", {"name": "initial_value"}).text = "0"
+        # A pitched wrist makes the calibrated camera look towards an object
+        # on the tabletop instead of straight across the room.
+        ET.SubElement(state, "param", {"name": "initial_value"}).text = "0.65" if name == "wrist_flex" else "0"
         ET.SubElement(joint, "state_interface", {"name": "velocity"})
     gazebo_control = ET.SubElement(robot, "gazebo")
     plugin = ET.SubElement(gazebo_control, "plugin", {

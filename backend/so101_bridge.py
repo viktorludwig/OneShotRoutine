@@ -103,9 +103,21 @@ class SO101Bridge:
         self._require()
         self._call("move_to_position_m", position_m=position)
 
+    def move_to_roll_deg(self, roll_deg: float) -> None:
+        self._require()
+        self._call("move_to_roll_deg", roll_deg=roll_deg)
+
     def current_joints(self) -> tuple[float, ...]:
         self._require()
         return tuple(self._call("current_joints"))
+
+    def sync_command_state(self) -> tuple[float, ...]:
+        self._require()
+        return tuple(self._call("sync_command_state"))
+
+    def configure_gazebo_profile(self, profile: str) -> None:
+        self._require()
+        self._call("configure_gazebo_profile", profile=profile)
 
     def send_action(self, joints: tuple[float, ...]) -> None:
         self._require()

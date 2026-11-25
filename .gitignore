@@ -9,3 +9,4 @@ frontend/*.tsbuildinfo
 sim/generated/
 tele-test/
 .DS_Store
+examples/
