@@ -6,6 +6,7 @@ from backend.pose_search import (
     DemoAction,
     SearchResult,
     Trial,
+    VisualMatchPolicy,
     load_demo_actions,
     replay_relative_plan,
     search_pose_turbo,
@@ -14,6 +15,26 @@ from backend.pose_search import (
 
 
 class PoseSearchTests(unittest.TestCase):
+    def test_metric_adapter_can_swap_similarity_and_overlap_sources(self):
+        def features(metrics):
+            return (metrics["maskDx"], metrics["maskDy"], math.log(metrics["apparentSize"]),
+                    metrics["perceptualDistance"], metrics["diceOverlap"])
+
+        policy = VisualMatchPolicy(0.1, 0.9, 0.1, 0.02, features)
+        metrics = {"maskDx": 0.03, "maskDy": 0, "apparentSize": 1.0,
+                   "perceptualDistance": 0.05, "diceOverlap": 0.95}
+        values = policy.values(metrics)
+        self.assertEqual(policy.phase(values), "position")
+        self.assertFalse(policy.accepts(values, "xyz"))
+        self.assertFalse(policy.accepts(values, "roll"))
+        self.assertAlmostEqual(policy.score(values, "roll"), 0.05)
+
+        result = search_pose_visual((0, 0, 0), lambda _: None, lambda: metrics, 0.1,
+                                    min_iou=0.9, max_trials=1, settle_s=0, max_center_error=0.02,
+                                    feature_adapter=features)
+        self.assertEqual(result.trials[0].phase, "position")
+        self.assertEqual(result.trials[0].metrics, metrics)
+
     def test_budget_radius_novelty_and_best_return(self):
         current = (0.0, 0.0, 0.0)
         moves = []
@@ -169,13 +190,13 @@ class PoseSearchTests(unittest.TestCase):
         result = search_pose_visual((0, 0, 0), positions.append, measure, 0.1,
                                     move_roll=move_roll, read_roll=lambda: roll,
                                     min_iou=0.9, max_trials=2, settle_s=0)
-        self.assertTrue(result.matched)
+        self.assertFalse(result.matched)
         self.assertEqual([trial.roll_deg for trial in result.trials], [None, 2])
         self.assertEqual(positions, [(0.0, 0.0, 0.0)])
         self.assertAlmostEqual(result.trials[0].distance, 0.18)
         self.assertAlmostEqual(result.trials[1].distance, 0.05)
 
-    def test_roll_match_uses_lpips_even_if_mask_and_size_shift(self):
+    def test_roll_uses_lpips_for_score_but_cannot_match_bad_geometry(self):
         roll = 0.0
         measurements = 0
 
@@ -194,10 +215,10 @@ class PoseSearchTests(unittest.TestCase):
         result = search_pose_visual((0, 0, 0), lambda _: None, measure, 0.1,
                                     move_roll=move_roll, read_roll=lambda: roll,
                                     min_iou=0.9, max_trials=2, settle_s=0)
-        self.assertTrue(result.matched)
+        self.assertFalse(result.matched)
         self.assertEqual([trial.roll_deg for trial in result.trials], [None, 2])
         self.assertEqual(result.best.distance, 0.05)
-        self.assertEqual(measurements, 3)  # LPIPS is confirmed with a fresh frame.
+        self.assertEqual(measurements, 2)
 
     def test_visual_search_requires_iou_and_confirms_all_metrics(self):
         observations = iter((
@@ -316,6 +337,219 @@ class PoseSearchTests(unittest.TestCase):
         self.assertTrue(result.matched)
         self.assertEqual(len(result.trials), 5)
         self.assertEqual(moves, 6)
+
+    def test_visual_search_retries_two_stable_but_missed_xyz_targets(self):
+        moves = 0
+        measurements = 0
+
+        def move(_position):
+            nonlocal moves
+            moves += 1
+            if moves in {2, 3}:
+                raise RuntimeError("SO-101 erreichte das XYZ-Ziel nach zwei Nachkorrekturen nicht")
+
+        def measure():
+            nonlocal measurements
+            measurements += 1
+            return {"centerDx": 0.08 if measurements == 1 else 0,
+                    "centerDy": 0, "scaleRatio": 1, "lpips": 0.05,
+                    "iou": 0.4 if measurements == 1 else 0.95}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    min_iou=0.9, max_trials=2, seed=2, settle_s=0)
+        self.assertTrue(result.matched)
+        self.assertEqual(len(result.trials), 2)
+        self.assertEqual(moves, 4)
+
+    def test_visual_search_reports_stalled_xyz_without_marking_match(self):
+        attempts = 0
+
+        def move(_position):
+            nonlocal attempts
+            attempts += 1
+            if attempts > 1:
+                raise RuntimeError("SO-101 bewegte sich trotz zwei Nachkorrekturen nicht zum XYZ-Ziel")
+
+        metrics = {"centerDx": 0.08, "centerDy": 0, "scaleRatio": 1,
+                   "lpips": 0.2, "iou": 0.4}
+        result = search_pose_visual((0, 0, 0), move, lambda: metrics, 0.1,
+                                    max_trials=4, seed=2, settle_s=0)
+        self.assertFalse(result.matched)
+        self.assertEqual(len(result.trials), 1)
+        self.assertEqual(attempts, 4)
+        self.assertIn("ohne messbare Bewegung", result.stop_reason)
+
+    def test_visual_search_returns_from_clipped_view(self):
+        current = (0.0, 0.0, 0.0)
+        moves = []
+
+        def move(position):
+            nonlocal current
+            current = position
+            moves.append(position)
+
+        def measure():
+            return {"centerDx": 0.08, "centerDy": 0, "scaleRatio": 1,
+                    "lpips": 0.2, "iou": 0.4,
+                    "objectClipped": current[0] > 0.004}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    max_trials=2, seed=2, settle_s=0)
+        self.assertFalse(result.matched)
+        self.assertTrue(any(position[0] > 0.004 for position in moves))
+        self.assertEqual(moves[-1], result.best.position_m)
+        self.assertTrue(all(not trial.metrics["objectClipped"] for trial in result.trials))
+
+    def test_visual_search_returns_when_segmentation_disappears(self):
+        current = (0.0, 0.0, 0.0)
+        moves = []
+
+        def move(position):
+            nonlocal current
+            current = position
+            moves.append(position)
+
+        def measure():
+            if current[0] > 0.004:
+                raise ValueError("Objekt im aktuellen Kamerabild nicht segmentiert")
+            return {"centerDx": 0.08, "centerDy": 0, "scaleRatio": 1,
+                    "lpips": 0.2, "iou": 0.4}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    max_trials=2, seed=2, settle_s=0)
+        self.assertFalse(result.matched)
+        self.assertTrue(any(position[0] > 0.004 for position in moves))
+        self.assertEqual(moves[-1], result.best.position_m)
+
+    def test_small_border_contact_can_match_without_visibility_probe(self):
+        moves = []
+        metrics = {"centerDx": 0, "centerDy": 0, "scaleRatio": 1,
+                   "lpips": 0.05, "iou": 0.95, "objectClipped": True,
+                   "borderContactFraction": 0.04}
+        result = search_pose_visual((0, 0, 0), moves.append, lambda: metrics, 0.1,
+                                    min_iou=0.9, max_trials=3, settle_s=0)
+        self.assertTrue(result.matched)
+        self.assertEqual(moves, [(0.0, 0.0, 0.0)])
+
+    def test_clipped_start_probes_for_visible_object_within_budget(self):
+        current = (0.0, 0.0, 0.0)
+        moves = []
+
+        def move(position):
+            nonlocal current
+            current = position
+            moves.append(position)
+
+        def measure():
+            clipped = current[0] < 0.003
+            return {"centerDx": 0.08 if clipped else 0, "centerDy": 0,
+                    "scaleRatio": 1, "lpips": 0.05,
+                    "iou": 0.4 if clipped else 0.95,
+                    "objectClipped": clipped,
+                    "borderContactFraction": 0.8 if clipped else 0}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    min_iou=0.9, max_trials=3, settle_s=0,
+                                    read_position=lambda: current)
+        self.assertTrue(result.matched)
+        self.assertEqual(moves[0], (0.004, 0.0, 0.0))
+        self.assertLessEqual(len(moves), 3)
+        self.assertLessEqual(len(result.trials), 2)
+
+    def test_strongly_clipped_start_remains_searchable_without_false_match(self):
+        moves = []
+        metrics = {"centerDx": 0.08, "centerDy": 0, "scaleRatio": 1,
+                   "lpips": 0.05, "iou": 0.4, "objectClipped": True,
+                   "borderContactFraction": 0.8}
+        result = search_pose_visual((0, 0, 0), moves.append, lambda: metrics, 0.1,
+                                    min_iou=0.9, max_trials=2, settle_s=0)
+        self.assertFalse(result.matched)
+        self.assertGreaterEqual(len(moves), 2)
+        self.assertEqual(len(result.trials), 1)
+        self.assertEqual(result.trials[0].phase, "visibility")
+        self.assertIn("Bildrand", result.stop_reason)
+
+    def test_strong_border_contact_vetoes_metric_match(self):
+        metrics = {"centerDx": 0, "centerDy": 0, "scaleRatio": 1,
+                   "lpips": 0.05, "iou": 0.95, "objectClipped": True,
+                   "borderContactFraction": 0.8}
+        result = search_pose_visual((0, 0, 0), lambda _: None, lambda: metrics, 0.1,
+                                    min_iou=0.9, max_trials=2, settle_s=0)
+        self.assertFalse(result.matched)
+
+    def test_missing_segmentation_stops_before_depth_search(self):
+        moves = []
+
+        def measure():
+            raise ValueError("Objekt im aktuellen Kamerabild nicht segmentiert")
+
+        result = search_pose_visual((0, 0, 0), moves.append, measure, 0.1,
+                                    max_trials=4, settle_s=0)
+        self.assertFalse(result.matched)
+        self.assertEqual(result.trials[0].phase, "visibility")
+        self.assertIn("nicht segmentiert", result.stop_reason)
+
+    def test_visibility_probe_continues_in_improving_direction(self):
+        current = (0.0, 0.0, 0.0)
+        moves = []
+
+        def move(position):
+            nonlocal current
+            current = position
+            moves.append(position)
+
+        def measure():
+            contact = max(0.0, 0.9 - 75 * current[0])
+            return {"centerDx": 0 if contact <= 0.15 else 0.08,
+                    "centerDy": 0, "scaleRatio": 1, "lpips": 0.05,
+                    "iou": 0.95 if contact <= 0.15 else 0.4,
+                    "objectClipped": contact > 0, "borderContactFraction": contact}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    min_iou=0.9, max_trials=4, settle_s=0,
+                                    read_position=lambda: current)
+        self.assertTrue(result.matched)
+        self.assertEqual([round(position[0], 3) for position in moves[:3]], [0.004, 0.008, 0.012])
+
+    def test_visibility_probe_stops_when_robot_drops_instead_of_moving_sideways(self):
+        current = (0.0, 0.0, 0.0)
+        moves = []
+
+        def move(position):
+            nonlocal current
+            moves.append(position)
+            current = (0.0, 0.0, -0.013)
+
+        def measure():
+            return {"centerDx": 0.08, "centerDy": 0.08, "scaleRatio": 1,
+                    "lpips": 0.2, "iou": 0.15, "objectClipped": True,
+                    "borderContactFraction": 0.6 if moves else 0.47}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    max_trials=4, settle_s=0, read_position=lambda: current)
+        self.assertFalse(result.matched)
+        self.assertEqual(len(moves), 1)
+        self.assertIn("XYZ-Ziel", result.stop_reason)
+
+    def test_unreachable_return_to_best_reports_unmatched_result(self):
+        current = (0.0, 0.0, 0.0)
+        moved_away = False
+
+        def move(position):
+            nonlocal current, moved_away
+            if moved_away and position == (0.0, 0.0, 0.0):
+                raise RuntimeError("XYZ-Ziel mit höchstens 5° Kameraabweichung und sicherem Gelenkpfad nicht erreichbar")
+            current = position
+            moved_away = moved_away or position != (0.0, 0.0, 0.0)
+
+        def measure():
+            return {"centerDx": 0.05 if moved_away else 0.01, "centerDy": 0,
+                    "scaleRatio": 1, "lpips": 0.2, "iou": 0.7 if moved_away else 0.8}
+
+        result = search_pose_visual((0, 0, 0), move, measure, 0.1,
+                                    max_trials=2, settle_s=0, read_position=lambda: current)
+        self.assertFalse(result.matched)
+        self.assertIn("nicht sicher wieder angefahren", result.stop_reason)
 
     def test_recorded_actions_are_time_selected(self):
         dataset = Path(__file__).resolve().parents[1] / "tele-test/test1_20261112_020002"

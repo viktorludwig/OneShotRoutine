@@ -6,14 +6,16 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import polars as pl
 import numpy as np
 
 from backend import app as api
-from backend.robot_workflow import align_reference_roll_opening, reference_joint_targets
-from backend.so101_worker import SO101Hardware
+from backend.robot_workflow import align_reference_roll_opening, find_matching_pose, reference_joint_targets
+from backend.so101_worker import SO101Hardware, wait_for_joint_settle, wait_for_position
 from backend.gazebo_ros_gateway import randomize_cube_pose, reset_cube_pose
+from backend import motion_diagnostics
 from backend.pose_search import SearchResult, Trial
 from sim import prepare_pai_cube
 
@@ -41,8 +43,471 @@ class FakeRobot:
     def send_action(self, joints):
         self.joints = tuple(joints)
 
+    def commanded_joints(self):
+        return self.joints
+
+    def settle_joints(self, joints, tolerance_deg=0.5, settle_timeout_s=4.0):
+        # An ideal servo: already at the last goal, nothing to correct.
+        return self.joints
+
+    def hold_position(self):
+        self.send_action(self.joints)
+        return self.joints
+
 
 class RobotApiTests(unittest.TestCase):
+    def setUp(self):
+        api.failed_reference_revision = None
+        api.failed_motion_revision = None
+        for name in ("backend.app.record_motion", "backend.so101_worker.record_motion"):
+            logging_patch = patch(name)
+            logging_patch.start()
+            self.addCleanup(logging_patch.stop)
+
+    def test_motion_diagnostics_records_command_and_measurement(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(motion_diagnostics, "LOG_PATH", Path(folder) / "motion.jsonl"):
+            motion_diagnostics.record_motion("joint_command", targetJoints=[73.4], measuredJoints=[76.4])
+            event = json.loads(motion_diagnostics.LOG_PATH.read_text().strip())
+        self.assertEqual(event["event"], "joint_command")
+        self.assertEqual(event["targetJoints"], [73.4])
+        self.assertEqual(event["measuredJoints"], [76.4])
+
+    def test_camera_mount_limits_view_direction_without_forcing_image_roll(self):
+        worker = SO101Hardware()
+        worker.tool_to_camera = np.eye(4)
+        yaw = np.deg2rad(30)
+        around_optical_axis = np.array([[np.cos(yaw), -np.sin(yaw), 0],
+                                        [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
+        tilt = np.deg2rad(6)
+        away_from_view = np.array([[np.cos(tilt), 0, np.sin(tilt)],
+                                   [0, 1, 0], [-np.sin(tilt), 0, np.cos(tilt)]])
+        self.assertAlmostEqual(worker.camera_orientation_error(around_optical_axis, np.eye(3)), 0)
+        self.assertGreater(worker.camera_orientation_error(away_from_view, np.eye(3)), 5)
+
+    def test_orientation_lock_uses_settled_encoders_as_command_origin(self):
+        class Kinematics:
+            def forward_kinematics(self, _joints):
+                return np.eye(4)
+
+        worker = SO101Hardware()
+        worker.kinematics = Kinematics()
+        worker.last_command = [9.0] * 6
+        with patch.object(worker, "current_joints", return_value=[1.0] * 6), \
+             patch("backend.so101_worker.time.sleep"):
+            worker.lock_search_orientation()
+        self.assertEqual(worker.last_command, [9.0] * 6)
+        self.assertEqual(worker.command_baseline, [1.0] * 6)
+        self.assertEqual(worker.search_roll, 1.0)
+
+    def test_joint_settle_waits_for_three_quiet_encoder_reads(self):
+        clock_s = [0.0]
+        readings = iter((0.0, 1.0, 1.2, 1.25, 1.27))
+
+        def read():
+            return [next(readings), 0, 0, 0, 0, 0]
+
+        def wait(seconds):
+            clock_s[0] += seconds
+
+        result = wait_for_joint_settle(read, clock=lambda: clock_s[0], wait=wait)
+        self.assertAlmostEqual(result[0], 1.27)
+
+    def test_joint_settle_rejects_quiet_encoders_away_from_goal(self):
+        clock_s = [0.0]
+
+        def wait(seconds):
+            clock_s[0] += seconds
+
+        with self.assertRaisesRegex(RuntimeError, "erreichte das Gelenkziel nicht"):
+            wait_for_joint_settle(lambda: [0.0] * 6, target=[1.0] * 6,
+                                  timeout_s=0.4, clock=lambda: clock_s[0], wait=wait)
+
+    def test_unexpected_api_error_is_returned_as_json(self):
+        class BrokenRobot:
+            connected = False
+            mode = "hardware"
+            def connect(self, *_args, **_kwargs):
+                raise OSError("worker pipe closed")
+
+        with patch.object(api, "robot", BrokenRobot()), patch.object(api.logging, "getLogger"):
+            client = TestClient(api.app, raise_server_exceptions=False)
+            response = client.post("/api/robot/connect", json={"port": "/dev/tty.test"})
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("worker pipe closed", response.json()["detail"])
+
+    def test_search_orientation_lock_is_cleared_after_failure(self):
+        class LockingRobot:
+            calls = []
+            def end_effector_position_m(self):
+                return (0.0, 0.0, 0.0)
+            def lock_search_orientation(self):
+                self.calls.append("lock")
+            def clear_search_orientation(self):
+                self.calls.append("clear")
+
+        robot = LockingRobot()
+        with patch("backend.robot_workflow.search_pose_visual", side_effect=RuntimeError("search failed")):
+            with self.assertRaisesRegex(RuntimeError, "search failed"):
+                find_matching_pose(robot, lambda: {}, 0.1)
+        self.assertEqual(robot.calls, ["lock", "clear"])
+
+    def test_last_follower_port_is_saved_and_reused(self):
+        class ConnectionRobot:
+            connected = False
+            mode = "hardware"
+
+            def connect(self, port, _robot_id, _urdf_path, *, gazebo_url=None):
+                self.port = port
+                self.connected = True
+                return {"ok": True}
+
+            def close(self):
+                self.connected = False
+
+        with tempfile.TemporaryDirectory() as folder:
+            port_file = Path(folder) / "connection.json"
+            robot = ConnectionRobot()
+            with patch.object(api, "APP_SETTINGS_PATH", port_file), \
+                 patch.object(api, "robot", robot), \
+                 patch.dict("os.environ", {"SO101_FOLLOWER_PORT": ""}):
+                client = TestClient(api.app)
+                first = client.post("/api/robot/connect", json={"port": "/dev/tty.test-follower"})
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(api.last_follower_port(), "/dev/tty.test-follower")
+                self.assertEqual(client.get("/api/status").json()["defaultFollowerPort"], "/dev/tty.test-follower")
+                self.assertEqual(client.post("/api/robot/disconnect").status_code, 200)
+                self.assertEqual(client.post("/api/robot/connect", json={"port": ""}).status_code, 200)
+                self.assertEqual(robot.port, "/dev/tty.test-follower")
+
+    def test_cartesian_settle_accepts_measured_pose_with_small_encoder_jitter(self):
+        clock_s = [0.0]
+        readings = iter(([0.0032, 0, 0], [0.0035, 0, 0],
+                         [0.0031, 0, 0], [0.0033, 0, 0]))
+
+        def wait(seconds):
+            clock_s[0] += seconds
+
+        actual = wait_for_position(lambda: next(readings), [0, 0, 0],
+                                   clock=lambda: clock_s[0], wait=wait)
+        self.assertEqual(actual, [0.0033, 0, 0])
+
+    def test_cartesian_settle_reports_real_target_error(self):
+        clock_s = [0.0]
+
+        def wait(seconds):
+            clock_s[0] += seconds
+
+        with self.assertRaisesRegex(RuntimeError, "bester Abstand 8.0 mm"):
+            wait_for_position(lambda: [0.008, 0, 0], [0, 0, 0], timeout_s=0.4,
+                              clock=lambda: clock_s[0], wait=wait)
+
+    def test_cartesian_move_replans_from_measured_undershoot(self):
+        class LaggyRobot:
+            joints = [0.0] * 6
+            commands = []
+
+            def get_observation(self):
+                return {f"{name}.pos": value for name, value in zip(
+                    ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"),
+                    self.joints)}
+
+            def send_action(self, action):
+                target = [action[f"{name}.pos"] for name in (
+                    "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+                self.commands.append(target)
+                self.joints = [actual + 0.2 * (command - actual)
+                               for actual, command in zip(self.joints, target)]
+                return action
+
+        class LinearKinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 1000
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 1000
+                return solved
+
+        worker = SO101Hardware()
+        worker.robot = LaggyRobot()
+        worker.kinematics = LinearKinematics()
+        worker.last_command = [0.0] * 6
+        with patch("backend.so101_worker.time.sleep"), \
+             patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()), \
+             patch("backend.so101_worker.wait_for_position",
+                   side_effect=lambda read, _target, **_kw: read()):
+            result = worker.move_to_position_m([0.012, 0.0, 0.0])
+        self.assertGreater(len(worker.robot.commands), 4)  # Initial plan needed correction.
+        self.assertLessEqual(abs(result["position_m"][0] - 0.012), 0.005)
+        self.assertAlmostEqual(worker.last_command[0], 12.0)
+        self.assertAlmostEqual(worker.command_baseline[0], worker.current_joints()[0])
+
+    def test_cartesian_move_rejects_large_undershoot(self):
+        class LinearKinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 1000
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 1000
+                return solved
+
+        worker = SO101Hardware()
+        worker.kinematics = LinearKinematics()
+        joints = [0.0] * 6
+
+        def send(command):
+            joints[0] = min(command[0], 6.0)  # A loaded joint stalls at 6 mm.
+
+        def sync():
+            worker.last_command = joints.copy()
+            return joints.copy()
+
+        with patch.object(worker, "current_joints", side_effect=lambda: joints.copy()), \
+             patch.object(worker, "end_effector_position_m", side_effect=lambda: [joints[0] / 1000, 0, 0]), \
+             patch.object(worker, "_send", side_effect=send), \
+             patch.object(worker, "sync_command_state", side_effect=sync), \
+             patch("backend.so101_worker.time.sleep"), \
+             patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()), \
+             patch("backend.so101_worker.wait_for_position", side_effect=lambda read, _target, **_kw: read()):
+            with self.assertRaisesRegex(RuntimeError, "erreichte das XYZ-Ziel"):
+                worker.move_to_position_m([0.02, 0, 0])
+        # Intermediate waypoints are no longer settled individually, so no
+        # verified waypoint exists; the stalled pose is held (with offset).
+        self.assertAlmostEqual(joints[0], 6.0)
+
+    def test_four_mm_probe_is_not_complete_without_motor_motion(self):
+        class Kinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 1000
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 1000
+                return solved
+
+        worker = SO101Hardware()
+        worker.kinematics = Kinematics()
+        with patch.object(worker, "current_joints", return_value=[0.0] * 6), \
+             patch.object(worker, "_send"), \
+             patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()), \
+             patch("backend.so101_worker.wait_for_position", side_effect=lambda read, _target, **_kw: read()):
+            with self.assertRaisesRegex(RuntimeError, "bewegte sich trotz zwei Nachkorrekturen nicht"):
+                worker.move_to_position_m([0.004, 0.0, 0.0])
+
+    def test_cartesian_move_rejects_pitch_drift_before_sending_commands(self):
+        class DriftingKinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 1000
+                angle = np.deg2rad(joints[1])
+                pose[:3, :3] = [[np.cos(angle), 0, np.sin(angle)],
+                                [0, 1, 0],
+                                [-np.sin(angle), 0, np.cos(angle)]]
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 1000
+                solved[1] = 10  # Would tilt the camera despite the requested pose.
+                return solved
+
+        worker = SO101Hardware()
+        worker.kinematics = DriftingKinematics()
+        worker.search_orientation = np.eye(3)
+        with patch.object(worker, "current_joints", return_value=[0.0] * 6), \
+             patch.object(worker, "end_effector_position_m", return_value=[0.0, 0.0, 0.0]), \
+             patch.object(worker, "_send") as send:
+            with self.assertRaisesRegex(RuntimeError, "5° Kameraabweichung"):
+                worker.move_to_position_m([0.004, 0.0, 0.0])
+        send.assert_not_called()
+
+    def test_cartesian_move_stops_when_measured_path_drops_out_of_plane(self):
+        class FallingRobot:
+            def __init__(self):
+                self.joints = [0.0] * 6
+                self.commands = []
+
+            def get_observation(self):
+                return {f"{name}.pos": value for name, value in zip(
+                    ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"),
+                    self.joints)}
+
+            def send_action(self, action):
+                command = [action[f"{name}.pos"] for name in (
+                    "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+                self.commands.append(command)
+                self.joints = command.copy()
+                self.joints[1] = -8.0  # Simulated gravity/load drift in Z beyond the 6 mm limit.
+                return action
+
+        class Kinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 1000
+                pose[2, 3] = joints[1] / 1000
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 1000
+                solved[1] = pose[2, 3] * 1000
+                return solved
+
+        worker = SO101Hardware()
+        worker.robot = FallingRobot()
+        worker.kinematics = Kinematics()
+        worker.last_command = [0.0] * 6
+        worker.last_good_command = [0.0] * 6
+        with patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()):
+            with self.assertRaisesRegex(RuntimeError, "Querabweichung 8.0 mm"):
+                worker.move_to_position_m([0.004, 0.0, 0.0])
+        # Hold the last verified goal; the measured -4 would lower the arm further.
+        self.assertEqual(worker.last_command, [0.0] * 6)
+        self.assertGreater(worker.robot.commands[-1][1], 0.0)  # Offset still carries the load.
+
+    def test_cartesian_move_splits_large_joint_change_on_verified_path(self):
+        class Robot:
+            def __init__(self):
+                self.joints = [0.0] * 6
+                self.commands = []
+
+            def get_observation(self):
+                return {f"{name}.pos": value for name, value in zip(
+                    ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"),
+                    self.joints)}
+
+            def send_action(self, action):
+                self.joints = [action[f"{name}.pos"] for name in (
+                    "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+                self.commands.append(self.joints.copy())
+                return action
+
+        class Kinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 6000
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 6000
+                return solved
+
+        worker = SO101Hardware()
+        worker.robot = Robot()
+        worker.kinematics = Kinematics()
+        worker.last_command = [0.0] * 6
+        with patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()), \
+             patch("backend.so101_worker.wait_for_position", side_effect=lambda read, _target, **_kw: read()):
+            result = worker.move_to_position_m([0.004, 0.0, 0.0])
+        self.assertAlmostEqual(result["position_m"][0], 0.004)
+        self.assertGreaterEqual(len(worker.robot.commands), 4)
+        previous = [0.0] * 6
+        for command in worker.robot.commands:
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(command, previous)), 8)
+            previous = command
+
+    def test_cartesian_move_rejects_unsafe_joint_interpolation_before_motion(self):
+        class Kinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 6000
+                if 0 < joints[0] < 12:
+                    pose[1, 3] = 0.01
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 6000
+                return solved
+
+        worker = SO101Hardware()
+        worker.kinematics = Kinematics()
+        worker.last_command = [0.0] * 6
+        with patch.object(worker, "current_joints", return_value=[0.0] * 6), \
+             patch.object(worker, "end_effector_position_m", return_value=[0.0, 0.0, 0.0]), \
+             patch.object(worker, "_send") as send:
+            with self.assertRaisesRegex(RuntimeError, "sicherem Gelenkpfad"):
+                worker.move_to_position_m([0.002, 0.0, 0.0])
+        send.assert_not_called()
+
+    def test_cartesian_move_returns_safe_prefix_for_visual_rescoring(self):
+        class Robot:
+            def __init__(self):
+                self.joints = [0.0] * 6
+                self.commands = []
+
+            def get_observation(self):
+                return {f"{name}.pos": value for name, value in zip(
+                    ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"),
+                    self.joints)}
+
+            def send_action(self, action):
+                self.joints = [action[f"{name}.pos"] for name in (
+                    "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+                self.commands.append(self.joints.copy())
+                return action
+
+        class Kinematics:
+            def forward_kinematics(self, joints):
+                pose = np.eye(4)
+                pose[0, 3] = joints[0] / 6000
+                if 0 < joints[1] < 12:
+                    pose[1, 3] = 0.01
+                return pose
+
+            def inverse_kinematics(self, seed, pose, **_kwargs):
+                solved = np.asarray(seed).copy()
+                solved[0] = pose[0, 3] * 6000
+                solved[1] = 12 if pose[0, 3] > 0.004 else 0
+                return solved
+
+        worker = SO101Hardware()
+        worker.robot = Robot()
+        worker.kinematics = Kinematics()
+        worker.last_command = [0.0] * 6
+        with patch("backend.so101_worker.wait_for_joint_settle", side_effect=lambda read, **_kw: read()), \
+             patch("backend.so101_worker.wait_for_position", side_effect=lambda read, _target, **_kw: read()):
+            result = worker.move_to_position_m([0.008, 0.0, 0.0])
+        self.assertAlmostEqual(result["position_m"][0], 0.004)
+        self.assertTrue(worker.robot.commands)
+        self.assertTrue(all(command[1] == 0 for command in worker.robot.commands))
+
+    def test_uploaded_lerobot_video_recovers_episode_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "meta").mkdir()
+            (root / "meta/info.json").write_text('{"total_episodes": 1}')
+            video = root / "file-000.mp4"
+            video.write_bytes(b"the recorded wrist video")
+            info = {"name": "test", "fps": 30, "durationS": 13.0, "episodeIndex": 0,
+                    "totalEpisodes": 1, "videoStartS": 0.0, "videoPath": video}
+
+            def dataset(key):
+                if key == api.DATASET_KEY:
+                    return root
+                raise HTTPException(422, "Other dataset unavailable")
+
+            with patch.object(api, "demo_dataset_dir", side_effect=dataset), \
+                 patch.object(api, "demo_metadata", return_value=info):
+                client = TestClient(api.app)
+                matched = client.post("/api/demo/identify-video", files={
+                    "file": ("file-000.mp4", video.read_bytes(), "video/mp4")})
+                unmatched = client.post("/api/demo/identify-video", files={
+                    "file": ("file-000.mp4", b"other recorded wrist video", "video/mp4")})
+        self.assertEqual(matched.status_code, 200)
+        self.assertEqual(matched.json()["demoMatches"][0]["datasetKey"], api.DATASET_KEY)
+        self.assertEqual(matched.json()["demoMatches"][0]["episodeIndex"], 0)
+        self.assertEqual(unmatched.json()["demoMatches"], [])
+
     def test_plan_error_keeps_match_for_retry(self):
         fake = FakeRobot()
         match = SearchResult(True, Trial((0.2, 0.0, 0.1), 0.05), (Trial((0.2, 0.0, 0.1), 0.05),),
@@ -125,11 +590,11 @@ class RobotApiTests(unittest.TestCase):
     def test_search_motion_limits_are_validated(self):
         client = TestClient(api.app)
         self.assertEqual(client.post("/api/robot/search", json={
-            "threshold": 0.1, "radius_cm": 7, "max_roll_deg": 15}).status_code, 422)
+            "threshold": 0.1, "radius_cm": 31, "max_roll_deg": 15}).status_code, 422)
         self.assertEqual(client.post("/api/robot/search", json={
-            "threshold": 0.1, "radius_cm": 3, "max_roll_deg": 31}).status_code, 422)
+            "threshold": 0.1, "radius_cm": 3, "max_roll_deg": 91}).status_code, 422)
 
-    def test_new_motion_sequence_forgets_stale_last_command(self):
+    def test_new_motion_sequence_rebases_guard_without_erasing_last_goal(self):
         class SimRobot:
             def get_observation(self):
                 return {f"{name}.pos": 0.0 for name in (
@@ -142,6 +607,8 @@ class RobotApiTests(unittest.TestCase):
         worker.robot = SimRobot()
         worker.last_command = [40.0] * 6
         self.assertEqual(worker.sync_command_state(), [0.0] * 6)
+        self.assertEqual(worker.last_command, [40.0] * 6)
+        self.assertEqual(worker.command_baseline, [0.0] * 6)
         worker.send_action([6.0, 0, 0, 0, 0, 0])
         self.assertEqual(worker.last_command[0], 6.0)
 
@@ -222,6 +689,10 @@ class RobotApiTests(unittest.TestCase):
             def send_action(self, joints):
                 self.commands.append(joints)
                 self.joints = joints
+            def settle_joints(self, joints, tolerance_deg=0.5, settle_timeout_s=4.0):
+                return self.joints
+            def hold_position(self):
+                return self.joints
 
         fake = SimRobot()
         action = type("Action", (), {"observed_joints": (21.0, -14.0, 0.0, 0.0, 0.0, 7.0)})()
@@ -239,6 +710,111 @@ class RobotApiTests(unittest.TestCase):
         self.assertGreaterEqual(fake.settling_reads, 5)
         self.assertTrue(response.json()["cubeReset"])
         reset_cube.assert_called_once()
+
+    def test_reference_pose_button_moves_hardware_before_search(self):
+        fake = FakeRobot()
+        commands = []
+        original_send = fake.send_action
+
+        def send(joints):
+            commands.append(tuple(joints))
+            original_send(joints)
+
+        fake.send_action = send
+        target = (14.0, -7.0, 0.0, 0.0, 7.0, 21.0)
+        action = SimpleNamespace(observed_joints=target)
+        with patch.object(api, "robot", fake), patch.object(api, "reference", {
+                "datasetKey": "tele-test", "demoStartS": 8.0, "episodeIndex": 0}), \
+             patch.object(api, "demo_metadata", return_value={"durationS": 35}), \
+             patch.object(api, "load_demo_actions", return_value=[action]), \
+             patch.object(api, "reset_gazebo_cube") as reset_cube, \
+             patch.object(api.time, "sleep"):
+            response = TestClient(api.app).post("/api/robot/reference-pose")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(fake.joints, target)
+        self.assertEqual(len(commands), 3)
+        self.assertTrue(all(max(abs(a - b) for a, b in zip(command, previous)) <= 7.001
+                            for command, previous in zip(commands, [(0.0,) * 6, *commands[:-1]])))
+        self.assertFalse(response.json()["cubeReset"])
+        reset_cube.assert_not_called()
+
+    def test_reference_pose_rejects_joint_limit_before_moving(self):
+        fake = FakeRobot()
+        action = SimpleNamespace(observed_joints=(120.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        with patch.object(api, "robot", fake), patch.object(api, "reference", {
+                "datasetKey": "tele-test", "demoStartS": 8.0, "episodeIndex": 0}), \
+             patch.object(api, "demo_metadata", return_value={"durationS": 35}), \
+             patch.object(api, "load_demo_actions", return_value=[action]):
+            response = TestClient(api.app).post("/api/robot/reference-pose")
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("shoulder_pan", response.json()["detail"])
+        self.assertEqual(fake.joints, (0.0,) * 6)
+
+    def test_reference_pose_reports_joint_that_did_not_reach_waypoint(self):
+        from fastapi import HTTPException
+
+        fake = FakeRobot()
+        fake.connected = True
+        fake.mode = "hardware"
+        commands = []
+        fake.send_action = lambda joints: commands.append(tuple(joints))
+        action = SimpleNamespace(observed_joints=(7.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        clock = [0.0]
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        with patch.object(api, "robot", fake), patch.object(api, "reference", {
+                "datasetKey": "tele-test", "demoStartS": 8.0, "episodeIndex": 0}), \
+             patch.object(api, "demo_metadata", return_value={"durationS": 35}), \
+             patch.object(api, "load_demo_actions", return_value=[action]), \
+             patch.object(api.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(api.time, "sleep", side_effect=wait):
+            with self.assertRaises(HTTPException) as error:
+                api.load_reference_pose()
+        self.assertIn("shoulder_pan blieb bei 0.0 statt 7.0", error.exception.detail)
+        self.assertEqual(commands[-1], (0.0,) * 6)
+
+    def test_failed_reference_pose_still_allows_search_from_current_pose(self):
+        trial = Trial((0.2, 0, 0.1), 0.3, {"lpips": 0.3}, "visibility")
+        fake = FakeRobot()
+        ref = {"prompt": "spray bottle", "object": {"areaPx": 10},
+               "_mask_array": np.ones((2, 2), dtype=np.uint8)}
+        with patch.object(api, "robot", fake), patch.object(api, "reference", ref), \
+             patch.object(api, "reference_revision", 14), \
+             patch.object(api, "failed_reference_revision", 14), \
+             patch("backend.robot_workflow.find_matching_pose",
+                   return_value=SearchResult(False, trial, (trial,))) as search:
+            client = TestClient(api.app)
+            allowed = client.post("/api/robot/search", json={"threshold": 0.1})
+        self.assertEqual(allowed.status_code, 200)
+        search.assert_called_once()
+
+    def test_failed_xyz_path_is_reported_but_does_not_block_next_search(self):
+        fake = FakeRobot()
+        ref = {"prompt": "spray bottle", "object": {"areaPx": 10},
+               "_mask_array": np.ones((2, 2), dtype=np.uint8)}
+        with patch.object(api, "robot", fake), patch.object(api, "reference", ref), \
+             patch.object(api, "reference_revision", 15), \
+             patch("backend.robot_workflow.find_matching_pose",
+                   side_effect=RuntimeError("SO-101 wich vom geplanten XYZ-Pfad ab")) as search:
+            client = TestClient(api.app)
+            first = client.post("/api/robot/search", json={"threshold": 0.1})
+            status = client.get("/api/status").json()
+            second = client.post("/api/robot/search", json={"threshold": 0.1})
+        self.assertEqual(first.status_code, 422)
+        self.assertTrue(status["motionRecoveryRequired"])
+        self.assertEqual(second.status_code, 422)  # The search ran again.
+        self.assertEqual(search.call_count, 2)
+
+    def test_reference_pose_explains_missing_demo_joints(self):
+        fake = FakeRobot()
+        with patch.object(api, "robot", fake), patch.object(api, "reference", {
+                "prompt": "spray bottle", "object": {"areaPx": 10}}):
+            response = TestClient(api.app).post("/api/robot/reference-pose")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("LeRobot-Datensatz", response.json()["detail"])
+        self.assertEqual(fake.joints, (0.0,) * 6)
 
     def test_cube_reset_uses_pose_from_generated_world(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -327,8 +903,13 @@ class RobotApiTests(unittest.TestCase):
             self.assertEqual(executed.json()["actionsSent"], 25)
             self.assertEqual(replay.call_count, 1)
             self.assertEqual(replay.call_args.kwargs["episode_index"], 0)
+            self.assertTrue(executed.json()["fromMatchedPose"])
             self.assertFalse(client.get("/api/status").json()["matchReady"])
-            self.assertEqual(client.post("/api/robot/execute", json={"end_s": 9.5}).status_code, 409)
+            # The match is consumed, but a second execution still runs from the current pose.
+            again = client.post("/api/robot/execute", json={"end_s": 9.5})
+            self.assertEqual(again.status_code, 200)
+            self.assertFalse(again.json()["fromMatchedPose"])
+            self.assertIsNone(replay.call_args.args[1])
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["trials"], 1)
         self.assertTrue(response.json()["matched"])
@@ -380,7 +961,7 @@ class RobotApiTests(unittest.TestCase):
         self.assertEqual(actions.status_code, 200)
         self.assertEqual(actions.json()["count"], 151)
 
-    def test_changed_orientation_invalidates_match_before_replay(self):
+    def test_changed_orientation_replays_from_current_pose_without_match(self):
         fake = FakeRobot()
         ref = {"datasetKey": "tele-test", "demoStartS": 8.67, "episodeIndex": 0, "prompt": "spray bottle", "object": {"areaPx": 100}, "_mask_array": object()}
         with patch.object(api, "robot", fake), patch.object(api, "reference", ref), \
@@ -392,9 +973,11 @@ class RobotApiTests(unittest.TestCase):
             client = TestClient(api.app)
             self.assertEqual(client.post("/api/robot/search", json={"threshold": 0.1}).status_code, 200)
             fake.joints = (3.0, 0, 0, 0, 0, 0)
+            replay.return_value = 4
             response = client.post("/api/robot/execute", json={"end_s": 9.5})
-            self.assertEqual(response.status_code, 409)
-            self.assertEqual(replay.call_count, 0)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["fromMatchedPose"])
+            self.assertIsNone(replay.call_args.args[1])  # The stale match is not used.
 
     def test_episode_index_selects_matching_video_and_actions(self):
         with tempfile.TemporaryDirectory() as directory:

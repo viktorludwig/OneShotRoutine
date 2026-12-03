@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import math
 import os
 import threading
@@ -18,21 +20,26 @@ from typing import Any
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.sam2_tracking import Sam2Tracker
+from backend.yoloe_remote import YOLOE_MIN_CONFIDENCE, RemoteSegmentation, YoloeServerError, select_detection
 from backend.so101_bridge import SO101Bridge
 from backend.pose_search import SearchResult, load_demo_actions
+from backend.motion_diagnostics import LOG_PATH as MOTION_LOG_PATH, record_motion
 from backend.url_videos import VIDEO_TYPES, VideoImportError, cached_video_path, import_video_url
+from backend.visual_matching import compare_images
 
 
 CACHE_DIR = Path(__file__).resolve().parents[1] / ".model-cache"
 VIDEO_CACHE_DIR = CACHE_DIR / "url-videos"
 DATASET_DIR = Path(os.getenv("LEROBOT_DATASET_DIR", Path(__file__).resolve().parents[1] / "tele-test/test1_20261112_020002"))
 DATASET_KEY = os.getenv("LEROBOT_DATASET_KEY", "tele-test")
+# Reference joints at most this far beyond a joint limit are moved onto the limit.
+REFERENCE_CLAMP_DEG = 4.0
 SIM_DATASET_KEY = "gazebo-demo"
 SIM_DATASET_DIR = Path(__file__).resolve().parents[1] / "examples/gazebo_action_demo"
 PAI_CUBE_DATASET_KEY = "ros-pai-cube"
@@ -53,11 +60,27 @@ class Camera:
         self.ready_event = threading.Event()
         self.latest: np.ndarray | None = None
         self.error: str | None = None
+        # LeRobot recorded the wrist camera at 640×480. Another mode of the same
+        # USB camera (e.g. 1280×720) has another aspect ratio and field of view,
+        # which skews apparent size and mask overlap against training frames.
+        self.width = int(os.getenv("SO101_CAMERA_WIDTH", "640"))
+        self.height = int(os.getenv("SO101_CAMERA_HEIGHT", "480"))
+
+    def set_resolution(self, width: int, height: int) -> bool:
+        """Request a capture mode; the capture restarts on the next frame."""
+        if not (16 <= width <= 4096 and 16 <= height <= 4096):
+            raise ValueError("Ungültige Kameraauflösung")
+        if (width, height) == (self.width, self.height):
+            return False
+        self.close()
+        with self.lock:
+            self.width, self.height = width, height
+        return True
 
     def _capture_loop(self, index: int) -> None:
         capture = cv2.VideoCapture(index)
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         capture.set(cv2.CAP_PROP_FPS, 30)
         capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not capture.isOpened():
@@ -134,6 +157,10 @@ class Camera:
 
 
 class Segmentation:
+    """YOLOE on this machine; used when ``YOLOE_URL`` is not set."""
+
+    label = "YOLOE lokal (yoloe-26n-seg)"
+
     def __init__(self) -> None:
         self.model: Any = None
         self.prompt: str | None = None
@@ -156,11 +183,14 @@ class Segmentation:
                 self.model.set_classes([prompt])
                 self.prompt = prompt
             result = self.model.predict(
-                bgr, imgsz=640, conf=0.05, retina_masks=True, verbose=False
+                bgr, imgsz=640, conf=YOLOE_MIN_CONFIDENCE, retina_masks=True, verbose=False
             )[0]
         if result.masks is None or not len(result.boxes):
             return None, None
-        selected = int(result.boxes.conf.argmax().item())
+        # Several detections: the largest plausible one is the object (a
+        # second, smaller blob is usually a reflection or a similar item).
+        selected = select_detection(result.boxes.conf.cpu().numpy(),
+                                    result.masks.data.flatten(1).sum(1).cpu().numpy())
         mask = result.masks.data[selected].cpu().numpy()
         if mask.shape != bgr.shape[:2]:
             mask = cv2.resize(mask, (bgr.shape[1], bgr.shape[0]))
@@ -168,7 +198,9 @@ class Segmentation:
 
 
 camera = Camera()
-segmenter = Segmentation()
+# YOLOE_URL (e.g. http://192.168.178.30:8000/predict) moves the YOLOE inference
+# to that server; without it the model runs locally.
+segmenter = RemoteSegmentation(os.environ["YOLOE_URL"]) if os.getenv("YOLOE_URL") else Segmentation()
 sam2_tracker = Sam2Tracker(CACHE_DIR / "sam2.1_hiera_tiny.pt")
 tracking_lock = threading.Lock()
 tracking_prompt: str | None = None
@@ -182,12 +214,17 @@ reference_lock = threading.Lock()
 reference_revision = 0
 matched_search: SearchResult | None = None
 matched_reference_revision: int | None = None
+failed_reference_revision: int | None = None
+failed_motion_revision: int | None = None
+# Image Jacobian and object distance learned by the visual servo, per reference revision.
+servo_models: dict[int, Any] = {}
 lpips_model: Any = None
 lpips_device = "cpu"
 lpips_lock = threading.Lock()
 robot = SO101Bridge()
 robot_task_lock = threading.Lock()
 robot_stop_event = threading.Event()
+APP_SETTINGS_PATH = Path(__file__).resolve().parents[1] / ".runtime/connection.json"
 search_progress_lock = threading.Lock()
 search_progress: dict[str, Any] = {"active": False, "sequence": 0, "analysis": None}
 
@@ -200,6 +237,14 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="OneShot visual comparison", lifespan=lifespan)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    logging.getLogger(__name__).exception("Unbehandelter API-Fehler", exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -223,14 +268,22 @@ class RobotConnection(BaseModel):
 
 class SearchRequest(BaseModel):
     threshold: float = Field(gt=0, le=10)
-    min_iou: float = Field(default=0.9, ge=0, le=1)
+    # The real SO-101 reached at most IoU 0.85 at the right pose (mask noise ±0.05).
+    min_iou: float = Field(default=0.8, ge=0, le=1)
     max_scale_error: float = Field(default=0.1, ge=0, le=1)
-    radius_cm: float = Field(default=3.0, ge=0.5, le=6.0)
-    max_roll_deg: float = Field(default=15.0, ge=0, le=30.0)
+    # Generous search limits: only joint limits, path checks and the stop
+    # button bound the arm; these keep a lost search from running forever.
+    radius_cm: float = Field(default=15.0, ge=0.5, le=30.0)
+    max_roll_deg: float = Field(default=45.0, ge=0, le=90.0)
+    orbit_deg: float = Field(default=30.0, ge=0, le=60.0)
+    max_measurements: int = Field(default=60, ge=5, le=300)
+    max_time_s: float = Field(default=360.0, ge=30, le=1800)
 
 
 class ExecuteRequest(BaseModel):
     end_s: float = Field(gt=0, le=3600)
+    # UI switch "Kollisionsprüfung"; off only logs URDF self-collisions.
+    check_collisions: bool = True
 
 
 def reset_gazebo_cube() -> None:
@@ -284,6 +337,20 @@ def encode_mask_overlay(mask: np.ndarray) -> str:
     if not ok:
         raise HTTPException(500, "Maske konnte nicht kodiert werden")
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def largest_component(mask: np.ndarray) -> np.ndarray:
+    """Keep only the largest connected blob of a mask.
+
+    With two blobs the centroid lay between them and the IoU stayed near
+    zero, so the search could not converge (30.11.).
+    """
+    binary = (mask > 0).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if count <= 2:
+        return mask
+    selected = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return np.where(labels == selected, 255, 0).astype(np.uint8)
 
 
 def gazebo_spray_mask(frame: np.ndarray) -> np.ndarray | None:
@@ -344,6 +411,7 @@ def analyze(
         mask, confidence = mask_override, confidence_override
     if mask is None:
         return result
+    mask = largest_component(mask)
     ys, xs = np.where(mask > 0)
     if len(xs) == 0:
         return result
@@ -356,6 +424,14 @@ def analyze(
     cv2.rectangle(overlay, (x0, y0), (x1, y1), (50, 235, 130), 2)
     result["image"] = encode_jpeg(overlay)
     result["maskOverlay"] = encode_mask_overlay(mask)
+    # A short contact at the image edge can be harmless; record how much of
+    # each visible object side meets it instead of treating every pixel alike.
+    edge_contact = max(
+        np.count_nonzero(np.any(mask[y0:y1, :3] > 0, axis=1)) / max(1, y1 - y0) if x0 <= 2 else 0,
+        np.count_nonzero(np.any(mask[y0:y1, width - 3:] > 0, axis=1)) / max(1, y1 - y0) if x1 >= width - 2 else 0,
+        np.count_nonzero(np.any(mask[:3, x0:x1] > 0, axis=0)) / max(1, x1 - x0) if y0 <= 2 else 0,
+        np.count_nonzero(np.any(mask[height - 3:, x0:x1] > 0, axis=0)) / max(1, x1 - x0) if y1 >= height - 2 else 0,
+    )
     result["object"] = {
         "x": x0,
         "y": y0,
@@ -366,6 +442,9 @@ def analyze(
         "centerX": round(float(xs.mean()), 1),
         "centerY": round(float(ys.mean()), 1),
         "confidence": confidence,
+        # A clipped mask cannot provide a trustworthy size or perspective.
+        "touchesBorder": x0 <= 2 or y0 <= 2 or x1 >= width - 2 or y1 >= height - 2,
+        "borderContactFraction": round(float(edge_contact), 3),
     }
     result["_mask_array"] = mask.copy()
 
@@ -417,23 +496,71 @@ def current_reference() -> dict[str, Any]:
         return public(reference)
 
 
+def last_follower_port() -> str:
+    try:
+        value = json.loads(APP_SETTINGS_PATH.read_text()).get("followerPort", "")
+        return value if isinstance(value, str) and len(value) <= 200 else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def remember_follower_port(port: str) -> None:
+    APP_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = APP_SETTINGS_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"followerPort": port}))
+    temporary.replace(APP_SETTINGS_PATH)
+
+
+@app.exception_handler(YoloeServerError)
+async def yoloe_server_error(_request: Any, exc: YoloeServerError) -> JSONResponse:
+    # Server down or failing: a clear 503 instead of an internal 500.
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     with reference_lock:
         match_ready = matched_search is not None and matched_reference_revision == reference_revision
+        reference_pose_failed = failed_reference_revision == reference_revision
+        motion_recovery_required = failed_motion_revision == reference_revision
     return {"cameraIndex": camera.index, "cameraSource": camera.source,
             "robotMode": getattr(robot, "mode", "hardware"), "referenceLoaded": reference is not None,
-            "robotConnected": robot.connected, "matchReady": match_ready and robot.connected,
-            "datasetKey": DATASET_KEY, "defaultFollowerPort": os.getenv("SO101_FOLLOWER_PORT", "")}
+            "robotConnected": robot.connected, "robotTaskBusy": robot_task_lock.locked(),
+            "matchReady": match_ready and robot.connected,
+            "referencePoseFailed": reference_pose_failed,
+            "motionRecoveryRequired": motion_recovery_required,
+            "datasetKey": DATASET_KEY, "segmentation": segmenter.label, "defaultFollowerPort": os.getenv("SO101_FOLLOWER_PORT") or last_follower_port()}
+
+
+@app.get("/api/robot/diagnostics")
+def motion_diagnostics() -> FileResponse:
+    if not MOTION_LOG_PATH.is_file():
+        raise HTTPException(404, "Noch kein Bewegungsprotokoll vorhanden")
+    return FileResponse(MOTION_LOG_PATH, media_type="application/x-ndjson",
+                        filename="motion-diagnostics.jsonl")
 
 
 @app.post("/api/video-url")
-def load_video_url(request: VideoUrlRequest) -> dict[str, str]:
+def load_video_url(request: VideoUrlRequest) -> dict[str, Any]:
     try:
-        video_id, _, name = import_video_url(request.url, VIDEO_CACHE_DIR)
+        video_id, path, name = import_video_url(request.url, VIDEO_CACHE_DIR)
     except VideoImportError as exc:
         raise HTTPException(422, str(exc)) from exc
-    return {"videoUrl": f"/api/video-url/{video_id}", "name": name}
+    return {"videoUrl": f"/api/video-url/{video_id}", "name": name,
+            "demoMatches": matching_demo_videos(path)}
+
+
+@app.post("/api/demo/identify-video")
+async def identify_demo_video(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Match a browser-selected video to local LeRobot files by exact content."""
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := await file.read(1024 * 1024):
+        size += len(chunk)
+        if size > 512 * 1024 * 1024:
+            raise HTTPException(413, "Video ist zu groß")
+        digest.update(chunk)
+    return {"demoMatches": matching_demo_videos_by_hash(size, digest.digest())}
 
 
 @app.get("/api/video-url/{video_id}")
@@ -445,14 +572,46 @@ def serve_video_url(video_id: str) -> FileResponse:
     return FileResponse(path, media_type=VIDEO_TYPES[path.suffix])
 
 
+def _complete_dataset(path: Path) -> bool:
+    """A LeRobot dataset with at least one episode, actions and videos."""
+    try:
+        info = json.loads((path / "meta/info.json").read_text())
+        return int(info.get("total_episodes", 0)) > 0 and (path / "data").is_dir() and (path / "videos").is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def demo_datasets() -> dict[str, Path]:
+    """All usable LeRobot datasets: the fixed ones plus every dataset folder
+    next to the default one (e.g. new recordings in tele-test/) and in
+    ``LEROBOT_DATASET_ROOTS`` (paths separated by ``os.pathsep``)."""
+    datasets: dict[str, Path] = {}
+    for key, path in ((DATASET_KEY, DATASET_DIR), (SIM_DATASET_KEY, SIM_DATASET_DIR),
+                      (PAI_CUBE_DATASET_KEY, PAI_CUBE_DATASET_DIR)):
+        if path.is_dir():
+            datasets[key] = path
+    known = {path.resolve() for path in datasets.values()}
+    roots = [DATASET_DIR.parent] + [Path(item) for item in os.getenv("LEROBOT_DATASET_ROOTS", "").split(os.pathsep) if item]
+    for root in roots:
+        candidates = [root] + (sorted(child for child in root.iterdir() if child.is_dir()) if root.is_dir() else [])
+        for path in candidates:
+            if path.resolve() in known or not _complete_dataset(path):
+                continue
+            key = path.name if path.name not in datasets else f"{root.name}/{path.name}"
+            datasets[key] = path
+            known.add(path.resolve())
+    return datasets
+
+
+def is_demo_dataset(dataset_key: str | None) -> bool:
+    return dataset_key is not None and dataset_key in demo_datasets()
+
+
 def demo_dataset_dir(dataset_key: str) -> Path:
-    if dataset_key == DATASET_KEY:
-        return DATASET_DIR
-    if dataset_key == SIM_DATASET_KEY and SIM_DATASET_DIR.is_dir():
-        return SIM_DATASET_DIR
-    if dataset_key == PAI_CUBE_DATASET_KEY and PAI_CUBE_DATASET_DIR.is_dir():
-        return PAI_CUBE_DATASET_DIR
-    raise HTTPException(422, "Unbekannter Demonstrationsdatensatz")
+    path = demo_datasets().get(dataset_key)
+    if path is None:
+        raise HTTPException(422, "Unbekannter Demonstrationsdatensatz")
+    return path
 
 
 def demo_metadata(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
@@ -494,6 +653,49 @@ def demo_metadata(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dic
             "videoStartS": row[prefix + "from_timestamp"], "videoPath": video_path}
 
 
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def matching_demo_videos_by_hash(size: int, digest: bytes) -> list[dict[str, Any]]:
+    """Return every episode using this exact video file, including its time offset."""
+    matches: list[dict[str, Any]] = []
+    checked: dict[Path, bool] = {}
+    for key in demo_datasets():
+        try:
+            dataset = demo_dataset_dir(key)
+            total = int(json.loads((dataset / "meta/info.json").read_text())["total_episodes"])
+        except (HTTPException, OSError, ValueError, KeyError):
+            continue
+        for episode in range(total):
+            try:
+                info = demo_metadata(episode, key)
+                path = info["videoPath"]
+                if path not in checked:
+                    checked[path] = path.stat().st_size == size and _sha256_file(path) == digest
+                if checked[path]:
+                    matches.append({"datasetKey": key, **{name: value for name, value in info.items()
+                                                      if name != "videoPath"}})
+            except (HTTPException, OSError, ValueError, KeyError):
+                continue
+    return matches
+
+
+def matching_demo_videos(path: Path) -> list[dict[str, Any]]:
+    return matching_demo_videos_by_hash(path.stat().st_size, _sha256_file(path))
+
+
+@app.get("/api/demo/datasets")
+def list_demo_datasets() -> dict[str, Any]:
+    labels = {SIM_DATASET_KEY: "Gazebo-Aktionsdemo", PAI_CUBE_DATASET_KEY: "ROS PAI · Würfel (Wrist)"}
+    return {"datasets": [{"key": key, "label": labels.get(key, key), "path": str(path)}
+                         for key, path in demo_datasets().items()]}
+
+
 @app.get("/api/demo/info")
 def demo_info(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
     info = demo_metadata(episode_index, dataset_key)
@@ -530,10 +732,16 @@ def connect_robot(connection: RobotConnection) -> dict[str, Any]:
                     or parsed.username or parsed.password or parsed.path not in {"", "/"}):
                 raise HTTPException(422, "Gazebo-Bridge muss eine lokale HTTP-Adresse sein")
             gazebo_url = connection.gazebo_url.rstrip("/")
-        elif not connection.port.strip():
+        port = connection.port.strip() or os.getenv("SO101_FOLLOWER_PORT") or last_follower_port()
+        if connection.mode != "gazebo" and not port:
             raise HTTPException(422, "Follower-Port fehlt")
-        result = robot.connect(connection.port, connection.robot_id, connection.urdf_path,
+        result = robot.connect(port, connection.robot_id, connection.urdf_path,
                                gazebo_url=gazebo_url)
+        if connection.mode == "hardware":
+            try:
+                remember_follower_port(port)
+            except OSError:
+                pass  # A successful hardware connection must not fail on settings I/O.
         if gazebo_url:
             camera.set_gazebo(gazebo_url)
             try:
@@ -577,52 +785,124 @@ def stop_robot_task() -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.post("/api/robot/reference-pose")
 @app.post("/api/robot/sim/initial-pose")
-def set_sim_initial_pose() -> dict[str, Any]:
-    global matched_search, matched_reference_revision
+def load_reference_pose() -> dict[str, Any]:
+    global matched_search, matched_reference_revision, failed_reference_revision, failed_motion_revision
     if not robot_task_lock.acquire(blocking=False):
         raise HTTPException(409, "Roboter führt bereits eine Aufgabe aus")
     try:
-        if not robot.connected or robot.mode != "gazebo":
-            raise HTTPException(409, "Zuerst Gazebo verbinden")
+        def hold_position() -> None:
+            # Hold the last verified goal. Re-sending the measured, sagged pose
+            # would release the gravity load and lower the arm further.
+            try:
+                held = robot.hold_position()
+                record_motion("reference_hold", holdJoints=list(held))
+            except (RuntimeError, ValueError) as exc:
+                record_motion("reference_hold_failed", error=str(exc))
+
+        if not robot.connected:
+            raise HTTPException(409, "SO-101 zuerst verbinden")
         with reference_lock:
             ref = reference
+            revision = reference_revision
             matched_search = None
             matched_reference_revision = None
-        if ref is None or ref.get("datasetKey") not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Zuerst einen Demonstrationsframe übernehmen")
+        if ref is None:
+            raise HTTPException(409, "Zuerst ein Referenzbild übernehmen")
+        if not is_demo_dataset(ref.get("datasetKey")) or ref.get("demoStartS") is None:
+            raise HTTPException(409, "Dieses Referenzbild enthält keine Gelenkpose; wähle einen Frame aus einem LeRobot-Datensatz")
         start_s = float(ref["demoStartS"])
         episode = int(ref.get("episodeIndex", 0))
         dataset_key = ref["datasetKey"]
-        robot.configure_gazebo_profile("ros-pai-cube" if dataset_key == PAI_CUBE_DATASET_KEY else "default")
+        if robot.mode != "gazebo" and dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY}:
+            raise HTTPException(409, "Diese Demonstration darf nur in Gazebo geladen werden")
+        if robot.mode == "gazebo":
+            robot.configure_gazebo_profile("ros-pai-cube" if dataset_key == PAI_CUBE_DATASET_KEY else "default")
         actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
                                     min(start_s + 0.1, demo_metadata(episode, dataset_key)["durationS"]), episode)
         if not actions:
             raise HTTPException(422, "Keine Gelenkposition am Referenzzeitpunkt gefunden")
         from backend.robot_workflow import reference_joint_targets
+        from backend.so101_worker import ALL_NAMES, BODY_LIMITS_DEG
         target = reference_joint_targets(actions[0].observed_joints)
+        # On hardware these are the calibrated servo ranges, not the URDF's.
+        read_limits = getattr(robot, "joint_limits", None)
+        limits = read_limits() if read_limits is not None else BODY_LIMITS_DEG
+        target = list(target)
+        for index, (name, value, (lower, upper)) in enumerate(zip(ALL_NAMES[:5], target[:5], limits)):
+            if not lower <= value <= upper:
+                # Recordings often rest at a servo stop (bottle1: shoulder
+                # -89.1° vs. planning limit -86.9°). A few degrees are clamped;
+                # the visual search corrects the slightly different view.
+                if min(abs(value - lower), abs(value - upper)) > REFERENCE_CLAMP_DEG:
+                    raise HTTPException(422, f"Referenzpose: {name} liegt außerhalb der Gelenkgrenzen "
+                                             f"({value:.1f}° bei Grenze {lower:.1f}°…{upper:.1f}°)")
+                target[index] = min(max(value, lower), upper)
+                record_motion("reference_clamped", joint=name, recordedDeg=value, targetDeg=target[index])
+        if not 0 <= target[5] <= 100:
+            raise HTTPException(422, "Referenzpose: Greiferöffnung liegt außerhalb der Gelenkgrenzen")
+        with reference_lock:
+            failed_reference_revision = revision
         origin = robot.sync_command_state()
         steps = max(1, math.ceil(max(abs(a - b) for a, b in zip(origin, target)) / 7.0))
         robot_stop_event.clear()
+        deadline = time.monotonic() + max(12, min(45, steps * 2.5))
         for index in range(1, steps + 1):
             if robot_stop_event.is_set():
                 raise HTTPException(409, "Startpose gestoppt")
-            robot.send_action(tuple(a + (b - a) * index / steps for a, b in zip(origin, target)))
-            time.sleep(0.2)
-        deadline = time.monotonic() + 4
+            waypoint = tuple(a + (b - a) * index / steps for a, b in zip(origin, target))
+            robot.send_action(waypoint)
+            # Do not queue the next joint step while the follower is still
+            # catching up with this one.
+            step_deadline = min(deadline, time.monotonic() + 2.5)
+            while time.monotonic() < step_deadline:
+                if robot_stop_event.is_set():
+                    raise HTTPException(409, "Startpose gestoppt")
+                measured = robot.current_joints()
+                record_motion("reference_waypoint", step=index, steps=steps,
+                              targetJoints=waypoint, measuredJoints=measured)
+                if max(abs(a - b) for a, b in zip(measured, waypoint)) <= 3:
+                    break
+                time.sleep(0.1)
+            else:
+                actual = robot.current_joints()
+                record_motion("reference_waypoint_blocked", step=index, steps=steps,
+                              targetJoints=waypoint, measuredJoints=actual)
+                hold_position()
+                lag = max(range(6), key=lambda joint: abs(actual[joint] - waypoint[joint]))
+                raise HTTPException(422, f"Referenzpose: {ALL_NAMES[lag]} blieb bei "
+                                    f"{actual[lag]:.1f} statt {waypoint[lag]:.1f} "
+                                    f"(Zwischenschritt {index}/{steps})")
+        try:
+            # The servos stop a few degrees short of a loaded goal; correct
+            # that steady-state error so the camera really sees the demo view.
+            robot.settle_joints(target, tolerance_deg=1.0, settle_timeout_s=8.0)
+        except RuntimeError as exc:
+            record_motion("reference_settle_failed", targetJoints=target, error=str(exc))
+        deadline = time.monotonic() + 6
         stable_reads = 0
         while time.monotonic() < deadline:
-            if max(abs(a - b) for a, b in zip(robot.current_joints(), target)) <= 1:
+            if max(abs(a - b) for a, b in zip(robot.current_joints(), target)) <= 2:
                 stable_reads += 1
             else:
                 stable_reads = 0
             if stable_reads >= 3:
-                cube_reset = dataset_key == PAI_CUBE_DATASET_KEY
+                cube_reset = robot.mode == "gazebo" and dataset_key == PAI_CUBE_DATASET_KEY
                 if cube_reset:
                     reset_gazebo_cube()
+                with reference_lock:
+                    if reference_revision == revision:
+                        failed_reference_revision = None
+                        failed_motion_revision = None
                 return {"joints": list(target), "cubeReset": cube_reset}
             time.sleep(0.1)
-        raise HTTPException(422, "Gazebo erreichte die Startpose nicht")
+        actual = robot.current_joints()
+        record_motion("reference_pose_blocked", targetJoints=target, measuredJoints=actual)
+        hold_position()
+        lag = max(range(6), key=lambda joint: abs(actual[joint] - target[joint]))
+        raise HTTPException(422, f"SO-101 erreichte die Referenzpose nicht: {ALL_NAMES[lag]} "
+                            f"{actual[lag]:.1f} statt {target[lag]:.1f}")
     except HTTPException:
         raise
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
@@ -657,12 +937,14 @@ def randomize_sim_cube() -> dict[str, float]:
 
 @app.post("/api/robot/search")
 def search_pose(request: SearchRequest) -> dict[str, Any]:
-    global matched_search, matched_reference_revision
+    global matched_search, matched_reference_revision, failed_motion_revision
     if not robot_task_lock.acquire(blocking=False):
         raise HTTPException(409, "Roboter führt bereits eine Aufgabe aus")
+    revision: int | None = None
     try:
         with search_progress_lock:
             search_progress.update(active=True, sequence=0, analysis=None)
+        reset_search_memory()
         robot_stop_event.clear()
         with reference_lock:
             ref = reference
@@ -671,6 +953,8 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
             matched_reference_revision = None
         if ref is None or ref.get("object") is None or ref.get("_mask_array") is None:
             raise HTTPException(409, "Zuerst ein segmentiertes Referenzbild übernehmen")
+        # A search may always start from the current pose, also after a failed
+        # reference pose or XYZ move; the arm now holds its last verified goal.
         if not robot.connected:
             raise HTTPException(409, "SO-101 zuerst verbinden")
         dataset_key = ref.get("datasetKey")
@@ -679,7 +963,7 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
         robot.sync_command_state()
         prompt = ref["prompt"]
         from backend.robot_workflow import align_reference_roll_opening, find_matching_pose
-        if dataset_key in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and ref.get("demoStartS") is not None:
+        if is_demo_dataset(dataset_key) and ref.get("demoStartS") is not None:
             start_s = float(ref["demoStartS"])
             episode = int(ref.get("episodeIndex", 0))
             actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
@@ -689,10 +973,28 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
                 gazebo_gripper_degrees=False,
                 should_stop=robot_stop_event.is_set,
             )
+        from backend.staged_search import SearchLimits
+        from backend.visual_servo import ServoModel
+        with reference_lock:
+            # Keep what earlier searches learned for this reference image only.
+            for stale in [key for key in servo_models if key != revision]:
+                del servo_models[stale]
+            servo_model = servo_models.setdefault(revision, ServoModel())
         result = find_matching_pose(robot, lambda: measure_current_visual(prompt), request.threshold,
                                     min_iou=request.min_iou, max_scale_error=request.max_scale_error,
                                     radius_m=request.radius_cm / 100, max_roll_deg=request.max_roll_deg,
-                                    should_stop=robot_stop_event.is_set)
+                                    should_stop=robot_stop_event.is_set, model=servo_model,
+                                    limits=SearchLimits(radius_m=request.radius_cm / 100,
+                                                        max_measurements=request.max_measurements,
+                                                        max_time_s=request.max_time_s,
+                                                        orbit_deg=request.orbit_deg,
+                                                        roll_deg=request.max_roll_deg),
+                                    log=record_motion)
+        if result.stop_reason and any(reason in result.stop_reason for reason in
+                                      ("XYZ-Ziel", "XYZ-Pfad", "Gelenkziel", "SO-101-Gelenke")):
+            with reference_lock:
+                if reference_revision == revision:
+                    failed_motion_revision = revision
         if result.matched:
             result = replace(result, best_joints=tuple(robot.current_joints()))
             with reference_lock:
@@ -700,16 +1002,24 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
                     raise HTTPException(409, "Referenzbild wurde während der Suche geändert")
                 matched_search = result
                 matched_reference_revision = revision
-        return {"matched": result.matched, "bestDistance": result.best.distance,
-                "bestMetrics": result.best.metrics, "lastPhase": result.trials[-1].phase,
+        return {"matched": result.matched, "stopReason": result.stop_reason,
+                # JSON has no infinity: no valid measurement gives no score.
+                "bestDistance": result.best.distance if math.isfinite(result.best.distance) else None,
+                "bestMetrics": result.best.metrics, "lastPhase": result.trials[-1].phase if result.trials else "start",
                 "bestPositionM": result.best.position_m, "trials": len(result.trials),
                 "trialDetails": [{"positionM": trial.position_m, "score": trial.distance,
                                   "phase": trial.phase, "rollDeg": trial.roll_deg,
                                   "metrics": trial.metrics} for trial in result.trials],
-                "matchReady": result.matched}
+                "matchReady": result.matched, **yoloe_warning(),
+                "motionRecoveryRequired": failed_motion_revision == revision}
     except HTTPException:
         raise
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        if any(reason in str(exc) for reason in
+               ("XYZ-Ziel", "XYZ-Pfad", "Gelenkziel", "SO-101-Gelenke")):
+            with reference_lock:
+                if reference_revision == revision:
+                    failed_motion_revision = revision
         raise HTTPException(422, str(exc)) from exc
     finally:
         with search_progress_lock:
@@ -721,11 +1031,17 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
 def get_search_progress(since: int = 0) -> dict[str, Any]:
     with search_progress_lock:
         return {"active": search_progress["active"], "sequence": search_progress["sequence"],
-                "analysis": search_progress["analysis"] if search_progress["active"] and search_progress["sequence"] > since else None}
+                "analysis": search_progress["analysis"] if search_progress["active"] and search_progress["sequence"] > since else None,
+                **yoloe_warning()}
+
+
+def yoloe_warning() -> dict[str, Any]:
+    return {"yoloeMissStreak": yoloe_misses["streak"], "yoloeMissStreakMax": yoloe_misses["max"],
+            "yoloeConfidence": yoloe_misses["confidence"], "yoloeMissWarningFrames": YOLOE_MISS_WARNING_FRAMES}
 
 
 @app.post("/api/robot/execute")
-def execute_action(request: ExecuteRequest) -> dict[str, int]:
+def execute_action(request: ExecuteRequest) -> dict[str, Any]:
     global matched_search, matched_reference_revision
     if not robot_task_lock.acquire(blocking=False):
         raise HTTPException(409, "Roboter führt bereits eine Aufgabe aus")
@@ -734,8 +1050,10 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
             ref = reference
             result = matched_search
             valid_match = result is not None and matched_reference_revision == reference_revision
-        if not valid_match or ref is None or ref.get("datasetKey") not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Für die Aktionsausführung einen LeRobot-Demonstrationsframe wählen und eine passende Pose suchen")
+        # The demo segment is defined by the reference frame; a pose match is
+        # optional. Without one, the segment is replayed from the current pose.
+        if ref is None or not is_demo_dataset(ref.get("datasetKey")) or ref.get("demoStartS") is None:
+            raise HTTPException(409, "Für die Aktionsausführung zuerst einen Frame aus einem LeRobot-Datensatz als Referenz übernehmen")
         dataset_key = ref["datasetKey"]
         if dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and getattr(robot, "mode", "hardware") != "gazebo":
             raise HTTPException(409, "Gazebo-Demonstration darf nur im Gazebo-Modus ausgeführt werden")
@@ -745,16 +1063,14 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
             raise HTTPException(422, "Endzeit muss nach dem Referenzframe und innerhalb des Videos liegen")
         if not robot.connected:
             raise HTTPException(409, "SO-101 zuerst verbinden")
-        if math.dist(robot.end_effector_position_m(), result.best.position_m) > 0.005:
-            with reference_lock:
-                matched_search = None
-                matched_reference_revision = None
-            raise HTTPException(409, "Roboter hat die gefundene Pose verlassen; erneut suchen")
-        if result.best_joints is not None and max(abs(a - b) for a, b in zip(robot.current_joints(), result.best_joints)) > 2:
-            with reference_lock:
-                matched_search = None
-                matched_reference_revision = None
-            raise HTTPException(409, "Kameraausrichtung oder Gelenkzustand haben sich verändert; erneut suchen")
+        if valid_match and (
+                math.dist(robot.end_effector_position_m(), result.best.position_m) > 0.005
+                or (result.best_joints is not None
+                    and max(abs(a - b) for a, b in zip(robot.current_joints(), result.best_joints)) > 2)):
+            # The arm left the matched pose: still execute, but from where it is now.
+            valid_match = False
+        if not valid_match:
+            result = None
         def consume_match() -> None:
             global matched_search, matched_reference_revision
             with reference_lock:
@@ -762,13 +1078,20 @@ def execute_action(request: ExecuteRequest) -> dict[str, int]:
                 matched_reference_revision = None
         robot_stop_event.clear()
         from backend.robot_workflow import execute_demo_segment
+        record_motion("execute_start", datasetKey=dataset_key, startS=start_s, endS=request.end_s,
+                      checkCollisions=request.check_collisions,
+                      fromMatchedPose=result is not None)
+        ignored: list[dict[str, Any]] = []
         sent = execute_demo_segment(robot, result, demo_dataset_dir(dataset_key), start_s, request.end_s,
                                     episode_index=episode_index,
                                     settle_grip=(dataset_key == PAI_CUBE_DATASET_KEY and robot.mode == "gazebo"),
                                     should_stop=robot_stop_event.is_set,
-                                    on_preflight_complete=consume_match)
+                                    on_preflight_complete=consume_match,
+                                    check_collisions=request.check_collisions,
+                                    on_plan=lambda plan: ignored.extend(plan.get("ignored_collisions") or []))
         consume_match()
-        return {"actionsSent": sent}
+        record_motion("execute_end", actionsSent=sent, checkCollisions=request.check_collisions)
+        return {"actionsSent": sent, "fromMatchedPose": result is not None, "ignoredCollisions": ignored}
     except HTTPException:
         raise
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
@@ -829,7 +1152,7 @@ async def set_reference(
     demo_start_s: float | None = Form(None, alias="demoStartS"),
     episode_index: int = Form(0, alias="episodeIndex"),
 ) -> dict[str, Any]:
-    global reference, reference_revision, matched_search, matched_reference_revision
+    global reference, reference_revision, matched_search, matched_reference_revision, failed_reference_revision, failed_motion_revision
     if robot_task_lock.locked():
         raise HTTPException(409, "Referenzbild während einer Roboteraufgabe nicht wechseln")
     data = await file.read()
@@ -846,7 +1169,7 @@ async def set_reference(
     else:
         result = analyze(frame, segment, prompt)
     if dataset_key is not None:
-        if dataset_key not in {DATASET_KEY, SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} or demo_start_s is None or not segment or result["object"] is None:
+        if not is_demo_dataset(dataset_key) or demo_start_s is None or not segment or result["object"] is None:
             raise HTTPException(422, "Demonstrationsframe muss aus einem unterstützten Video stammen und segmentiert sein")
         if not 0 <= demo_start_s < demo_metadata(episode_index, dataset_key)["durationS"]:
             raise HTTPException(422, "Demonstrationszeit liegt außerhalb des Videos")
@@ -860,17 +1183,28 @@ async def set_reference(
         reference_revision += 1
         matched_search = None
         matched_reference_revision = None
+        failed_reference_revision = None
+        failed_motion_revision = None
+    if dataset_key is not None and camera.source == "usb":
+        # A training frame came from this wrist camera: capture live frames in
+        # the same mode, so both images share aspect ratio and field of view.
+        if camera.set_resolution(int(result["width"]), int(result["height"])):
+            reset_tracking()
     return public(result)
 
 
 def camera_mjpeg_frames():
-    """Send fresh camera frames independently of segmentation and robot tasks."""
-    while True:
+    """Send a short-lived stream so development reloads can finish promptly."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         started = time.monotonic()
         try:
             frame = prepare_live_frame(camera.frame())
         except HTTPException:
             return
+        if frame.shape[1] > 640:
+            preview_height = max(1, round(frame.shape[0] * 640 / frame.shape[1]))
+            frame = cv2.resize(frame, (640, preview_height), interpolation=cv2.INTER_AREA)
         ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
             return
@@ -907,7 +1241,7 @@ def live_frame(segment: bool = True, prompt: str = "spray bottle", sam2: bool = 
             if sam2_tracker.state is None:
                 mask, confidence = (gazebo_spray_mask(frame), None) if camera.source == "gazebo" else segmenter.mask(frame, prompt)
                 if mask is not None:
-                    mask = sam2_tracker.seed(frame, mask)
+                    mask = sam2_tracker.seed(frame, largest_component(mask))
                 source = ("Gazebo-Rotmaske → SAM 2.1 Tiny" if mask is not None else "Gazebo-Rotmaske (Suche)") if camera.source == "gazebo" else ("YOLOE → SAM 2.1 Tiny" if mask is not None else "YOLOE (Suche)")
             else:
                 try:
@@ -975,7 +1309,7 @@ def video_frame(
                     mask, confidence = segmenter.mask(frame, prompt)
                     if mask is None:
                         raise HTTPException(422, "YOLOE fand kein Objekt im Startbild")
-                    mask = video_tracker.seed(frame, mask)
+                    mask = video_tracker.seed(frame, largest_component(mask))
                     source = "YOLOE → SAM 2.1 Tiny"
                 else:
                     raise HTTPException(409, "Spray im Startbild anklicken oder YOLOE-Start wählen")
@@ -997,34 +1331,8 @@ def add_comparison(result: dict[str, Any], prompt: str) -> None:
 
 
 def comparison_metrics(ref: dict[str, Any], live: dict[str, Any], size_weight: float = 0.2) -> dict[str, Any]:
-    """Use one formula for the displayed and searched visual distance."""
-    live_fraction = live["object"]["areaPx"] / (live["width"] * live["height"])
-    ref_fraction = ref["object"]["areaPx"] / (ref["width"] * ref["height"])
-    scale_ratio = math.sqrt(live_fraction / ref_fraction)
-    center_dx = live["object"]["centerX"] / live["width"] - ref["object"]["centerX"] / ref["width"]
-    center_dy = live["object"]["centerY"] / live["height"] - ref["object"]["centerY"] / ref["height"]
-    iou = None
-    if ref.get("_mask_array") is not None and live.get("_mask_array") is not None:
-        ref_mask = ref["_mask_array"] > 0
-        live_mask = cv2.resize(live["_mask_array"], (ref_mask.shape[1], ref_mask.shape[0]),
-                               interpolation=cv2.INTER_NEAREST) > 0
-        union = np.count_nonzero(ref_mask | live_mask)
-        iou = float(np.count_nonzero(ref_mask & live_mask) / union) if union else 0.0
-    lpips = None
-    distance = None
-    if ref.get("_normalized_array") is not None and live.get("_normalized_array") is not None:
-        lpips = lpips_distance(ref["_normalized_array"], live["_normalized_array"])
-        distance = lpips + size_weight * abs(math.log(scale_ratio))
-    return {
-        "scaleRatio": round(scale_ratio, 3),
-        "depthDirection": "zurück" if scale_ratio > 1.03 else "näher" if scale_ratio < 0.97 else "passend",
-        "iou": round(iou, 4) if iou is not None else None,
-        "centerDx": round(center_dx, 4),
-        "centerDy": round(center_dy, 4),
-        "centerDistance": round(math.hypot(center_dx, center_dy), 4),
-        "lpips": lpips,
-        "distance": round(distance, 4) if distance is not None else None,
-    }
+    """Keep live display and pose search on the same metric implementation."""
+    return compare_images(ref, live, lpips_distance, size_weight=size_weight)
 
 
 def measure_current_distance(prompt: str = "spray bottle", size_weight: float = 0.2) -> float:
@@ -1045,17 +1353,167 @@ def measure_current_distance(prompt: str = "spray bottle", size_weight: float = 
     return comparison_metrics(ref, result, size_weight)["distance"]
 
 
-def measure_current_visual(prompt: str = "spray bottle") -> dict[str, Any]:
-    """Acquire a fresh segmented camera frame for the multi-criterion search."""
+SEARCH_MEASUREMENT_SAMPLES = 3
+MEDIAN_METRICS = ("scaleRatio", "iou", "centerDx", "centerDy", "centerDistance", "lpips", "distance",
+                  "borderContactFraction")
+
+
+def median_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Robust per-metric median of several frames taken at one pose.
+
+    At a fixed pose, single frames varied by up to 0.08 LPIPS, 0.06 scale and
+    0.1 IoU (mask flicker). The median removes such outliers without delay.
+    """
+    combined = dict(samples[0])
+    for key in MEDIAN_METRICS:
+        values = [sample[key] for sample in samples if sample.get(key) is not None]
+        combined[key] = float(np.median(values)) if values else None
+    combined["objectClipped"] = sum(bool(sample.get("objectClipped")) for sample in samples) * 2 > len(samples)
+    combined["depthDirection"] = ("zurück" if combined["scaleRatio"] > 1.03 else
+                                  "näher" if combined["scaleRatio"] < 0.97 else "passend")
+    combined["samples"] = len(samples)
+    return combined
+
+
+# At most this many frames per search measurement may come from SAM 2 (~1 s each).
+SEARCH_TRACKED_FRAMES = 2
+search_tracker = Sam2Tracker(CACHE_DIR / "sam2.1_hiera_tiny.pt")
+search_memory: dict[str, Any] = {}  # Last frame/mask YOLOE segmented during the current search.
+
+
+# Consecutive frames without a YOLOE detection from which the UI warns (two failed measurements).
+YOLOE_MISS_WARNING_FRAMES = 6
+yoloe_misses = {"streak": 0, "max": 0, "confidence": None}
+
+
+def reset_search_memory() -> None:
+    search_memory.clear()
+    search_tracker.reset()
+    yoloe_misses.update(streak=0, max=0, confidence=None)
+
+
+def note_yoloe_frame(detected: bool, confidence: float | None = None) -> None:
+    """Count frames in a row in which YOLOE found nothing (SAM 2 may still have
+    filled in). A long streak usually means the prompt does not fit: on 1.12.
+    "spray" instead of "spray bottle" gave confidences of only 0.05-0.13."""
+    if detected:
+        yoloe_misses.update(streak=0, confidence=confidence)
+    else:
+        yoloe_misses["streak"] += 1
+        yoloe_misses["max"] = max(yoloe_misses["max"], yoloe_misses["streak"])
+
+
+def remember_search_mask(frame: np.ndarray, mask: np.ndarray, prompt: str) -> None:
+    search_memory.update(frame=prepare_live_frame(frame).copy(), mask=mask.copy(), prompt=prompt, seeded=False)
+
+
+def track_search_mask(frame: np.ndarray, prompt: str) -> dict[str, Any] | None:
+    """Follow the last YOLOE mask of this search into ``frame`` with SAM 2.
+
+    Seeded from the last frame YOLOE segmented; further misses keep tracking
+    from there. A mask that is empty or changed size by more than 3x is
+    rejected as a lost track.
+    """
+    if camera.source == "gazebo" or search_memory.get("prompt") != prompt or search_memory.get("mask") is None:
+        return None
+    frame = prepare_live_frame(frame)
+    try:
+        with tracking_lock:
+            if search_tracker.predictor is None and sam2_tracker.predictor is not None:
+                search_tracker.predictor, search_tracker.device = sam2_tracker.predictor, sam2_tracker.device
+            if not search_memory.get("seeded"):
+                search_tracker.seed(search_memory["frame"], search_memory["mask"])
+                search_memory["seeded"] = True
+            elif search_tracker.state is not None and search_tracker.state["num_frames"] >= 8:
+                # Tracking time grew from 0.6 to 1.8 s per frame with the memory; restart it.
+                search_tracker.seed(search_tracker.last_frame, search_tracker.last_mask)
+            mask = largest_component(search_tracker.track(frame))
+    except (RuntimeError, ValueError) as exc:
+        record_motion("search_tracking_failed", error=str(exc))
+        search_memory["seeded"] = False
+        return None
+    area, previous = int(np.count_nonzero(mask)), int(np.count_nonzero(search_memory["mask"]))
+    if area == 0 or not previous / 3 <= area <= previous * 3:
+        record_motion("search_tracking_failed", error="SAM-2-Maske leer oder Größe unplausibel",
+                      areaPx=area, previousAreaPx=previous)
+        search_memory["seeded"] = False
+        return None
+    return analyze(frame, True, prompt, mask, None, "SAM 2.1 (YOLOE-Aussetzer)")
+
+
+def measure_current_visual(prompt: str = "spray bottle",
+                           samples: int = SEARCH_MEASUREMENT_SAMPLES) -> dict[str, Any]:
+    """Acquire fresh segmented camera frames and return their median metrics."""
     with reference_lock:
         ref = reference
     if ref is None or ref["prompt"] != prompt or ref.get("_mask_array") is None:
         raise ValueError("Zuerst ein segmentiertes Referenzbild mit demselben Objektprompt wählen")
-    result = analyze_camera_frame(camera.frame(), True, prompt)
-    if result.get("_mask_array") is None:
+    measured: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    unsegmented: dict[str, Any] | None = None
+    confidences: list[float] = []
+    frames = 0
+    # Adaptive sampling: 3 frames normally; if the detector flickers (on 1.12.
+    # 64 of 90 measurements failed, sometimes 0.5 s after a success at the
+    # same pose), take up to 3 more frames before reporting "not segmented".
+    # A failed measurement makes the servo return to its best view, which
+    # looked like the arm wrongly backing away from the object.
+    tracked_frames = 0
+    while frames < max(1, samples) or (samples > 1 and len(measured) < 2 and frames < 2 * samples):
+        frames += 1
+        raw = camera.frame()
+        frame_result = analyze_camera_frame(raw, True, prompt)
+        note_yoloe_frame(frame_result.get("_mask_array") is not None,
+                         (frame_result.get("object") or {}).get("confidence"))
+        if frame_result.get("_mask_array") is None:
+            # YOLOE missed it (confidence was only 0.055-0.13 on 1.12.):
+            # let SAM 2 follow the last good mask into this frame instead.
+            tracked = track_search_mask(raw, prompt) if tracked_frames < SEARCH_TRACKED_FRAMES else None
+            if tracked is None:
+                unsegmented = frame_result
+                continue
+            tracked_frames += 1
+            frame_result = tracked
+        else:
+            remember_search_mask(raw, frame_result["_mask_array"], prompt)
+        if (frame_result.get("object") or {}).get("confidence") is not None:
+            confidences.append(float(frame_result["object"]["confidence"]))
+        frame_metrics = comparison_metrics(ref, frame_result)
+        if frame_metrics["resolutionMismatch"]:
+            # Different aspect ratios mean different fields of view; the search
+            # would converge at a systematically wrong distance.
+            raise RuntimeError(f"Kamerabild {frame_metrics['liveSize']} und Referenz {frame_metrics['referenceSize']} haben "
+                               "unterschiedliche Seitenverhältnisse; Kamera auf die Auflösung des Trainingsvideos stellen")
+        measured.append((frame_result, frame_metrics))
+    # Lost masks are tolerated; at least two frames (one when sampling once) must segment.
+    if not measured or len(measured) < min(2, max(1, samples)):
+        record_motion("search_measurement_failed", reason="Objekt nicht segmentiert",
+                      segmentedFrames=len(measured), frames=frames)
+        if unsegmented is not None:
+            # Show the frame without a mask, so the user sees what the camera saw.
+            with search_progress_lock:
+                if search_progress["active"]:
+                    search_progress["sequence"] += 1
+                    search_progress["analysis"] = public(unsegmented)
         raise ValueError("Objekt im aktuellen Kamerabild nicht segmentiert")
-    metrics = comparison_metrics(ref, result)
+    metrics = median_metrics([item[1] for item in measured])
+    metrics["segmentedFrames"] = f"{len(measured)}/{frames}"
+    if tracked_frames:
+        metrics["sam2TrackedFrames"] = tracked_frames
+    if confidences:
+        metrics["detectionConfidence"] = round(float(np.median(confidences)), 3)
+    # Show the frame closest to the median size so image and numbers agree.
+    result = min(measured, key=lambda item: abs(item[1]["scaleRatio"] - metrics["scaleRatio"]))[0]
     result["comparison"] = metrics
+    if robot.connected:
+        state_reader = getattr(robot, "motion_state", None)
+        if callable(state_reader):
+            try:
+                motion_state = state_reader()
+            except (RuntimeError, ValueError):
+                motion_state = None
+        else:
+            motion_state = None
+        record_motion("search_measurement", metrics=metrics, motionState=motion_state)
     with search_progress_lock:
         if search_progress["active"]:
             search_progress["sequence"] += 1

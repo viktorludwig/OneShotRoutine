@@ -9,6 +9,16 @@ from backend import app as api
 
 
 class VisionApiTests(unittest.TestCase):
+    def test_live_stream_ends_so_reload_can_complete(self):
+        frame = np.zeros((16, 16, 3), np.uint8)
+        with patch.object(api.camera, "frame", return_value=frame), \
+             patch.object(api.time, "monotonic", side_effect=[0, 0, 0, 0, 11]), \
+             patch.object(api.time, "sleep"):
+            frames = api.camera_mjpeg_frames()
+            self.assertIn(b"Content-Type: image/jpeg", next(frames))
+            with self.assertRaises(StopIteration):
+                next(frames)
+
     def test_live_stream_sends_fresh_frames_without_segmentation(self):
         first = np.zeros((16, 16, 3), np.uint8)
         second = np.full((16, 16, 3), 255, np.uint8)
@@ -64,6 +74,15 @@ class VisionApiTests(unittest.TestCase):
         self.assertEqual(result["object"]["width"], 20)
         self.assertEqual(result["_normalized_array"].shape, (192, 192, 3))
         self.assertEqual(int(result["_mask_array"].sum()), 800 * 255)
+
+    def test_analysis_distinguishes_short_border_contact(self):
+        frame = np.full((80, 100, 3), 255, np.uint8)
+        mask = np.zeros((80, 100), np.uint8)
+        mask[20:60, 3:22] = 255
+        mask[39:41, :3] = 255
+        result = api.analyze(frame, True, "spray bottle", mask, None, "Testmaske")
+        self.assertTrue(result["object"]["touchesBorder"])
+        self.assertLessEqual(result["object"]["borderContactFraction"], 0.15)
 
     def test_display_and_search_use_same_distance(self):
         normalized = np.zeros((192, 192, 3), np.uint8)

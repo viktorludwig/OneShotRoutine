@@ -7,6 +7,7 @@ follower: /dev/tty.usbmodem5B141121841 follower
 follower_camera: 0
 LEADER_PORT=/dev/tty.usbmodem5B140327341
 FOLLOWER_PORT=/dev/tty.usbmodem5B141121841
+YOLOE_URL=http://192.168.178.30:8000/predict
 
 ### calibration leader
 
@@ -26,10 +27,10 @@ lerobot-calibrate \
 
 lerobot-teleoperate \
  --robot.type=so101_follower \
- --robot.port=FOLLOWER_PORT \
+ --robot.port=$FOLLOWER_PORT \
  --robot.id=follower \
  --teleop.type=so101_leader \
- --teleop.port=LEADER_PORT \
+ --teleop.port=$LEADER_PORT \
  --teleop.id=leader
 
 ## Cameras
@@ -42,16 +43,16 @@ hier id ist 0
 
 lerobot-record \
  --robot.type=so101_follower \
- --robot.port=FOLLOWER_PORT \
+ --robot.port=$FOLLOWER_PORT \
  --robot.id=follower \
  --robot.cameras="{ wrist: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
  --teleop.type=so101_leader \
- --teleop.port=LEADER_PORT \
+ --teleop.port=$LEADER_PORT \
  --teleop.id=leader \
  --display_data=true \
- --dataset.repo_id=test1 \
+ --dataset.repo_id=bottle1 \
  --dataset.num_episodes=1 \
- --dataset.single_task="Lift the spray" \
+ --dataset.single_task="Lift a 0.3l bottle and place it in an attached basket." \
 --dataset.push_to_hub=False
 
 # Optional: --dataset.rgb_encoder.vcodec=auto
