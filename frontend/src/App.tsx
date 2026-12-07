@@ -8,8 +8,10 @@ type ObjectInfo = {
 type Analysis = {
   image: string; maskOverlay: string | null; normalized: string | null; width: number; height: number
   object: ObjectInfo | null; prompt: string; source?: string | null; datasetKey?: string
+  demoStartS?: number; episodeIndex?: number; packageName?: string; packageEndS?: number
   comparison?: { scaleRatio: number; depthDirection: string; lpips: number | null; distance: number | null; iou: number | null; centerDx: number; centerDy: number; centerDistance: number; objectClipped?: boolean; borderContactFraction?: number; referenceSize?: string; liveSize?: string; resolutionMismatch?: boolean } | null
 }
+type ActionPackage = { name: string; prompt: string; dataset: string; episodeIndex: number; referenceS: number; endS: number; actionCount: number; robotType: string | null }
 type DemoInfo = { name: string; fps: number; durationS: number; episodeIndex: number; totalEpisodes: number; videoStartS: number }
 type DemoMatch = DemoInfo & { datasetKey: string }
 type SearchResult = YoloeWarning & { matched: boolean; stopReason?: string | null; bestDistance: number | null; bestPositionM: number[]; bestMetrics: Analysis['comparison']; lastPhase: string; trials: number; matchReady: boolean; motionRecoveryRequired?: boolean; trialDetails?: { rollDeg: number | null; phase: string; metrics: Analysis['comparison'] }[] }
@@ -117,6 +119,9 @@ export default function App() {
   const [searchMeasurementCount, setSearchMeasurementCount] = useState(0)
   const [yoloeWarning, setYoloeWarning] = useState<YoloeWarning | null>(null)
   const [segmentationLabel, setSegmentationLabel] = useState('')
+  const [packages, setPackages] = useState<ActionPackage[]>([])
+  const [packageChoice, setPackageChoice] = useState('')
+  const [packagesDir, setPackagesDir] = useState('')
   const [executeBusy, setExecuteBusy] = useState(false)
   const [initialPoseBusy, setInitialPoseBusy] = useState(false)
   const [cubeBusy, setCubeBusy] = useState(false)
@@ -155,10 +160,12 @@ export default function App() {
   const robotBusy = searchBusy || executeBusy || initialPoseBusy || cubeBusy || reconnectBusy
 
   useEffect(() => {
+    refreshPackages()
     fetch('/api/demo/datasets').then(readJson).then((data: { datasets: { key: string; label: string }[] }) => { if (data.datasets.length) setDatasets(data.datasets) }).catch(() => {})
     fetch('/api/status').then(readJson).then(status => { setSegmentationLabel(status.segmentation ?? ''); if (!savedAtStartup || status.robotConnected) setCameraIndex(status.cameraIndex); setRobotConnected(status.robotConnected); setMatchReady(status.matchReady); if (!savedAtStartup || status.robotConnected) setRobotMode(status.robotMode); setDatasetKey(current => current === 'tele-test' && !savedAtStartup ? status.datasetKey : current); setRobotPort(current => current || status.defaultFollowerPort); if (status.robotConnected) { setSourceMode('camera'); setCameraActive(true) } }).catch(() => {})
-    fetch('/api/reference').then(readJson).then(async (loaded: Analysis & { demoStartS?: number; episodeIndex?: number; datasetKey?: string }) => {
+    fetch('/api/reference').then(readJson).then(async (loaded: Analysis) => {
       setReference(loaded); setShowReferencePreview(true); setPrompt(loaded.prompt); setActivePrompt(loaded.prompt)
+      if (loaded.packageName) { applyPackageReference(loaded); return }
       const key = loaded.datasetKey ?? 'tele-test'
       if (loaded.demoStartS != null) { setDatasetKey(key); setSelectedDemoStart(loaded.demoStartS); setSelectedDemoEpisodeIndex(loaded.episodeIndex ?? 0); setReferenceTime(loaded.demoStartS) }
       const info = await readJson(await fetch(`/api/demo/info?dataset_key=${encodeURIComponent(key)}&episode_index=${loaded.episodeIndex ?? 0}`)) as DemoInfo
@@ -183,12 +190,12 @@ export default function App() {
     if (selectedDemoStart === null || selectedDemoEpisodeIndex === null || demoEnd <= selectedDemoStart) { setActionCount(null); return }
     let cancelled = false
     const timer = window.setTimeout(() => {
-      const query = new URLSearchParams({ start_s: String(selectedDemoStart), end_s: String(demoEnd), episode_index: String(selectedDemoEpisodeIndex), dataset_key: datasetKey })
+      const query = new URLSearchParams({ start_s: String(selectedDemoStart), end_s: String(demoEnd), episode_index: String(selectedDemoEpisodeIndex), dataset_key: reference?.packageName ? reference.datasetKey ?? datasetKey : datasetKey })
       fetch(`/api/demo/actions?${query}`).then(readJson).then(data => { if (!cancelled) setActionCount(data.count) })
         .catch(() => { if (!cancelled) setActionCount(null) })
     }, 250)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [selectedDemoStart, selectedDemoEpisodeIndex, demoEnd, datasetKey])
+  }, [selectedDemoStart, selectedDemoEpisodeIndex, demoEnd, datasetKey, reference?.packageName, reference?.datasetKey])
 
   useEffect(() => {
     if (!cameraActive || sourceMode !== 'camera' || robotBusy) return
@@ -372,6 +379,30 @@ export default function App() {
       setSearchResult(null)
       return true
     } catch (e) { setError((e as Error).message); return false }
+    finally { setBusy(false) }
+  }
+
+  function refreshPackages() {
+    fetch('/api/action-packages').then(readJson).then((data: { directory: string; packages: ActionPackage[] }) => {
+      setPackages(data.packages); setPackagesDir(data.directory)
+      setPackageChoice(current => current || data.packages[0]?.name || '')
+    }).catch(() => {})
+  }
+
+  function applyPackageReference(loaded: Analysis) {
+    setReference(loaded); setShowReferencePreview(true); setPrompt(loaded.prompt); setActivePrompt(loaded.prompt)
+    setSelectedDemoStart(loaded.demoStartS ?? null); setSelectedDemoEpisodeIndex(loaded.episodeIndex ?? 0)
+    setReferenceTime(loaded.demoStartS ?? 0)
+    if (loaded.packageEndS != null) setDemoEnd(loaded.packageEndS)
+    if (loaded.packageName) setPackageChoice(loaded.packageName)
+  }
+
+  const loadPackage = async () => {
+    if (!packageChoice) return
+    setBusy(true); setError(''); setSearchResult(null); setMatchReady(false); setActionMessage('')
+    try {
+      applyPackageReference(await requestJson(`/api/action-packages/${encodeURIComponent(packageChoice)}/load`, { method: 'POST' }) as Analysis)
+    } catch (e) { setError((e as Error).message) }
     finally { setBusy(false) }
   }
 
@@ -699,7 +730,7 @@ export default function App() {
           <label htmlFor="search-roll">Roll ± (°)</label>
           <input id="search-roll" className="number-input" type="number" min="0" max="90" step="1" value={maxRollDeg} onChange={e => setMaxRollDeg(Number(e.target.value))} disabled={robotBusy} />
           <label htmlFor="demo-end">Bewegung bis (s)</label>
-          <input id="demo-end" className="number-input" type="number" min={selectedDemoStart ?? 0} max={demoInfo?.durationS} step="0.1" value={demoEnd} onChange={e => setDemoEnd(Number(e.target.value))} disabled={robotBusy} />
+          <input id="demo-end" className="number-input" type="number" min={selectedDemoStart ?? 0} max={reference?.packageEndS ?? demoInfo?.durationS} step="0.1" value={demoEnd} onChange={e => setDemoEnd(Number(e.target.value))} disabled={robotBusy} />
           <small>{selectedDemoStart === null ? 'Demonstrationsframe als Referenz wählen' : `Episode ${selectedDemoEpisodeIndex ?? 0} · Start ${selectedDemoStart.toFixed(2)} s${actionCount === null ? '' : ` · ${actionCount} Aktionen`}`}</small>
         </div>
         {robotError && <p className="error">{robotError}</p>}
@@ -715,6 +746,8 @@ export default function App() {
             <label className="episode-select">Datensatz <select aria-label="Datensatz" value={datasetKey} onChange={e => void loadDatasetEpisode(0, true, e.target.value)} disabled={robotBusy}>{(datasets.some(item => item.key === datasetKey) ? datasets : [...datasets, { key: datasetKey, label: datasetKey }]).map(item => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
             {demoInfo && <><label className="episode-select">Episode <select aria-label="Episodenindex" value={episodeIndex} onChange={e => void loadDatasetEpisode(Number(e.target.value), isDemoVideo)} disabled={robotBusy}>{Array.from({ length: demoInfo.totalEpisodes }, (_, index) => <option key={index} value={index}>{index}</option>)}</select></label><button className="ghost" onClick={() => void loadDatasetEpisode(episodeIndex, true)} disabled={robotBusy || demoInfo.episodeIndex !== episodeIndex}>Demo-Video laden</button></>}
           </div>
+          <div className="video-url-row"><label htmlFor="action-package">Aktionspaket</label><select id="action-package" className="package-select" value={packageChoice} onChange={e => setPackageChoice(e.target.value)} onFocus={refreshPackages} disabled={robotBusy || busy || !packages.length}>{packages.length ? packages.map(item => <option key={item.name} value={item.name}>{item.name} · „{item.prompt}“ · {item.referenceS.toFixed(1)}–{item.endS.toFixed(1)} s · {item.actionCount} Aktionen</option>) : <option value="">Keine Pakete in {packagesDir || 'exports/'}</option>}</select><button onClick={() => void loadPackage()} disabled={!packageChoice || robotBusy || busy}>Paket laden</button></div>
+          {reference?.packageName && <p className="reference-confidence">Referenz aus Aktionspaket „{reference.packageName}“ · ohne Video</p>}
           <div className="video-url-row"><label htmlFor="training-video-url">Video-URL</label><input id="training-video-url" type="url" value={videoUrlInput} onChange={e => setVideoUrlInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void openVideoUrl() }} placeholder="https://…/video.mp4" disabled={urlBusy} /><button onClick={() => void openVideoUrl()} disabled={urlBusy}>{urlBusy ? 'Lade Video …' : 'URL öffnen'}</button></div>
           {images.length > 0 && <div className="source-row"><span>{images.length} Trainingsbilder</span><select value={selectedImage} onChange={e => { const i = Number(e.target.value); setSelectedImage(i); void submitReference(images[i], refSeg) }}>{images.map((file, i) => <option key={`${file.name}-${i}`} value={i}>{i + 1}. {file.name}</option>)}</select></div>}
           <div className="toolbar source-tabs training-tabs"><button className={videoUrl && !showReferencePreview ? '' : 'ghost'} onClick={() => setShowReferencePreview(false)} disabled={!videoUrl}>Video</button><button className={showReferencePreview ? '' : 'ghost'} onClick={() => setShowReferencePreview(true)} disabled={!reference}>Referenzbild</button></div>

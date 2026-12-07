@@ -153,6 +153,18 @@ python3 -m backend.gazebo_ros_gateway
 
 Auf macOS für den Gateway-Prozess den Python-3.11-Interpreter des ROS-Pakets verwenden: `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3 -m backend.gazebo_ros_gateway`. Mit `ros2 topic echo /joint_states --once`, `ros2 topic echo /so101/wrist/image_raw --once` und `ros2 control list_controllers` prüfen, ob Zustände, Bild und beide Controller ankommen. Danach FastAPI und React wie oben in ihren **eigenen** Python-/Node-Umgebungen starten. In der App **Gazebo / ROS 2** wählen, mit `http://127.0.0.1:8765` verbinden und **Gazebo-Aktionsdemo** als Datensatz wählen. Bei Sekunde 1 den Frame übernehmen, **Referenzpose laden**, **Pose suchen** und nach Treffer **Aktion ausführen** klicken. Der [Test mit Gazebo-Wrist-Video, 2 cm Objektversatz und 21 ausgeführten Aktionen](examples/README.md) enthält Video, Messwerte und Wiederholungsanleitung. Mit `python3 -m sim.set_spray_offset --cm 2` lässt sich der Spray in der laufenden Gazebo-Welt gezielt verschieben; `--cm 0` stellt ihn zurück. Die Referenz muss aus genau derselben Kamerakonfiguration stammen.
 
+## Aktionspakete (ohne Video)
+
+Für den Einsatz auf einem anderen Rechner lässt sich eine einzelne Aktion aus einem LeRobot-Datensatz als kleines Paket (etwa 100 KB) exportieren:
+
+```bash
+.app-venv/bin/python -m backend.export_action tele-test/bottle1_20261130_001651 exports/bottle1_lift --reference-s 7.42 --prompt "bottle"
+```
+
+Das Paket enthält `manifest.json` (Quelle, Roboter, Gelenknamen, Zeitbereich, Prompt, Referenzobjekt), `actions.parquet` (Gelenkaktionen und -stellungen vom Referenzzeitpunkt bis `--end-s`, standardmäßig bis zum Episodenende) sowie `reference/mask.png` und `reference/object.png` (Objekt auf Weiß, Eingabe für LPIPS). Mit `--with-frame` kommt der Referenzframe als JPEG dazu. Segmentiert wird mit demselben Code wie in der App, mit gesetztem `YOLOE_URL` auf dem Server; bei einer YOLOE-Konfidenz unter 0,25 warnt das Skript.
+
+Die App listet alle Pakete in `exports/` (oder `ACTION_PACKAGES_DIR`) unter **Aktionspaket**. **Paket laden** übernimmt Referenzobjekt, Referenzpose und Aktionsende; Suche und Ausführung brauchen danach weder Video noch Datensatz.
+
 ## Pose suchen und Demonstrationsbewegung ausführen
 
 Der Bildabgleich ist in drei Stellen aufgeteilt: `backend.visual_matching` berechnet IoU, Schwerpunkt, scheinbare Größe und Perspektivabstand; `backend.pose_search.VisualMatchPolicy` entscheidet anhand dieser Werte über Fehlergröße, Bewegungsart, Bewertung und Treffer; `search_pose_visual` erzeugt die tatsächlichen XYZ-, radialen und Roll-Versuche. `MetricProviders` erlaubt den Austausch einzelner Bildmetriken bei unveränderten API-Feldern für die Webapp. Für Metriken mit anderen Feldnamen kann `feature_adapter` die Ergebnisse auf die fünf Suchmerkmale Schwerpunkt-X/-Y, logarithmische Größe, Perspektivabstand und Überlappung abbilden.

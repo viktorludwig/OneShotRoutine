@@ -9,7 +9,7 @@ from typing import Callable, Protocol
 
 import numpy as np
 
-from backend.pose_search import SearchResult, load_demo_actions, replay_relative_plan, search_pose_visual
+from backend.pose_search import DemoAction, SearchResult, load_demo_actions, replay_relative_plan, search_pose_visual
 from backend.staged_search import SearchLimits, SearchRobot, staged_search
 from backend.visual_servo import PRIOR_REFERENCE_DISTANCE_M, ServoModel, servo_to_reference
 
@@ -174,7 +174,7 @@ def find_matching_pose(
 def execute_demo_segment(
     robot: MotionAdapter,
     match: SearchResult | None,
-    dataset_dir: Path,
+    dataset_dir: Path | None,
     start_s: float,
     end_s: float,
     episode_index: int = 0,
@@ -184,12 +184,15 @@ def execute_demo_segment(
     on_preflight_complete: Callable[[], None] | None = None,
     check_collisions: bool = True,
     on_plan: Callable[[dict], None] | None = None,
+    actions: tuple[DemoAction, ...] | None = None,
 ) -> int:
     """Play the selected demonstration interval relative to the current pose.
 
     ``match`` is the pose-search result when one is still valid, else None.
     """
-    actions = load_demo_actions(dataset_dir, start_s, end_s, episode_index)
+    # ``actions`` from an action package replaces the dataset lookup.
+    if actions is None:
+        actions = load_demo_actions(dataset_dir, start_s, end_s, episode_index)
     if check_collisions:
         plan = robot.plan_relative_actions([item.joints for item in actions], actions[0].observed_joints)
     else:

@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend import action_package
 from backend.sam2_tracking import Sam2Tracker
 from backend.yoloe_remote import YOLOE_MIN_CONFIDENCE, RemoteSegmentation, YoloeServerError, select_detection
 from backend.so101_bridge import SO101Bridge
@@ -488,6 +489,48 @@ def public(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if not key.startswith("_")}
 
 
+@app.get("/api/action-packages")
+def list_action_packages() -> dict[str, Any]:
+    return {"directory": str(action_package.PACKAGES_DIR), "packages": action_package.list_packages()}
+
+
+@app.post("/api/action-packages/{name}/load")
+def load_action_package(name: str) -> dict[str, Any]:
+    """Use an exported action package as reference: object, joints and actions."""
+    global reference, reference_revision, matched_search, matched_reference_revision, failed_reference_revision, failed_motion_revision
+    if robot_task_lock.locked():
+        raise HTTPException(409, "Referenz während einer Roboteraufgabe nicht wechseln")
+    try:
+        result = action_package.load_reference(action_package.package_dir(name))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(422, f"Aktionspaket „{name}“ ist unvollständig: {exc}") from exc
+    mask = result["_mask_array"]
+    frame = result.pop("_frame_array")
+    if frame is None:
+        # Packages without frame.jpg: show the mask on a dark background.
+        frame = np.full((result["height"], result["width"], 3), 24, np.uint8)
+    overlay = frame.copy()
+    green = np.zeros_like(frame)
+    green[:, :] = (80, 210, 100)
+    overlay[mask > 0] = cv2.addWeighted(frame, 0.68, green, 0.32, 0)[mask > 0]
+    result.update(image=encode_jpeg(overlay), maskOverlay=encode_mask_overlay(mask),
+                  normalized=encode_jpeg(result["_normalized_array"]))
+    with reference_lock:
+        if robot_task_lock.locked():
+            raise HTTPException(409, "Referenz während einer Roboteraufgabe nicht wechseln")
+        reference = result
+        reference_revision += 1
+        matched_search = None
+        matched_reference_revision = None
+        failed_reference_revision = None
+        failed_motion_revision = None
+    if camera.source == "usb" and camera.set_resolution(int(result["width"]), int(result["height"])):
+        reset_tracking()
+    return public(result)
+
+
 @app.get("/api/reference")
 def current_reference() -> dict[str, Any]:
     with reference_lock:
@@ -614,6 +657,29 @@ def demo_dataset_dir(dataset_key: str) -> Path:
     return path
 
 
+def is_package_reference(ref: dict[str, Any] | None) -> bool:
+    return ref is not None and ref.get("_package_dir") is not None
+
+
+def has_joint_reference(ref: dict[str, Any] | None) -> bool:
+    """The reference frame comes with joint data (LeRobot dataset or action package)."""
+    return (ref is not None and ref.get("demoStartS") is not None
+            and (is_demo_dataset(ref.get("datasetKey")) or is_package_reference(ref)))
+
+
+def reference_duration(ref: dict[str, Any]) -> float:
+    if is_package_reference(ref):
+        return float(ref["packageEndS"])
+    return demo_metadata(int(ref.get("episodeIndex", 0)), ref["datasetKey"])["durationS"]
+
+
+def reference_actions(ref: dict[str, Any], start_s: float, end_s: float) -> tuple[Any, ...]:
+    """Demo rows for the reference: from its action package or its LeRobot dataset."""
+    if is_package_reference(ref):
+        return action_package.load_actions(Path(ref["_package_dir"]), start_s, end_s)
+    return load_demo_actions(demo_dataset_dir(ref["datasetKey"]), start_s, end_s, int(ref.get("episodeIndex", 0)))
+
+
 def demo_metadata(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
     import polars as pl
 
@@ -709,6 +775,15 @@ def demo_video(episode_index: int = 0, dataset_key: str = DATASET_KEY) -> FileRe
 
 @app.get("/api/demo/actions")
 def demo_actions(start_s: float, end_s: float, episode_index: int = 0, dataset_key: str = DATASET_KEY) -> dict[str, Any]:
+    if dataset_key.startswith(action_package.PACKAGE_KEY_PREFIX):
+        try:
+            actions = action_package.load_actions(
+                action_package.package_dir(dataset_key.removeprefix(action_package.PACKAGE_KEY_PREFIX)), start_s, end_s)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"count": len(actions), "firstS": actions[0].timestamp_s, "lastS": actions[-1].timestamp_s}
     if not 0 <= start_s < end_s <= demo_metadata(episode_index, dataset_key)["durationS"]:
         raise HTTPException(422, "Ungültiges Demonstrationsintervall")
     try:
@@ -810,17 +885,15 @@ def load_reference_pose() -> dict[str, Any]:
             matched_reference_revision = None
         if ref is None:
             raise HTTPException(409, "Zuerst ein Referenzbild übernehmen")
-        if not is_demo_dataset(ref.get("datasetKey")) or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Dieses Referenzbild enthält keine Gelenkpose; wähle einen Frame aus einem LeRobot-Datensatz")
+        if not has_joint_reference(ref):
+            raise HTTPException(409, "Dieses Referenzbild enthält keine Gelenkpose; wähle einen Frame aus einem LeRobot-Datensatz oder ein Aktionspaket")
         start_s = float(ref["demoStartS"])
-        episode = int(ref.get("episodeIndex", 0))
         dataset_key = ref["datasetKey"]
         if robot.mode != "gazebo" and dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY}:
             raise HTTPException(409, "Diese Demonstration darf nur in Gazebo geladen werden")
         if robot.mode == "gazebo":
             robot.configure_gazebo_profile("ros-pai-cube" if dataset_key == PAI_CUBE_DATASET_KEY else "default")
-        actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
-                                    min(start_s + 0.1, demo_metadata(episode, dataset_key)["durationS"]), episode)
+        actions = reference_actions(ref, start_s, min(start_s + 0.1, reference_duration(ref)))
         if not actions:
             raise HTTPException(422, "Keine Gelenkposition am Referenzzeitpunkt gefunden")
         from backend.robot_workflow import reference_joint_targets
@@ -963,11 +1036,9 @@ def search_pose(request: SearchRequest) -> dict[str, Any]:
         robot.sync_command_state()
         prompt = ref["prompt"]
         from backend.robot_workflow import align_reference_roll_opening, find_matching_pose
-        if is_demo_dataset(dataset_key) and ref.get("demoStartS") is not None:
+        if has_joint_reference(ref):
             start_s = float(ref["demoStartS"])
-            episode = int(ref.get("episodeIndex", 0))
-            actions = load_demo_actions(demo_dataset_dir(dataset_key), start_s,
-                                        min(start_s + 0.1, demo_metadata(episode, dataset_key)["durationS"]), episode)
+            actions = reference_actions(ref, start_s, min(start_s + 0.1, reference_duration(ref)))
             align_reference_roll_opening(
                 robot, actions[0].observed_joints,
                 gazebo_gripper_degrees=False,
@@ -1052,15 +1123,16 @@ def execute_action(request: ExecuteRequest) -> dict[str, Any]:
             valid_match = result is not None and matched_reference_revision == reference_revision
         # The demo segment is defined by the reference frame; a pose match is
         # optional. Without one, the segment is replayed from the current pose.
-        if ref is None or not is_demo_dataset(ref.get("datasetKey")) or ref.get("demoStartS") is None:
-            raise HTTPException(409, "Für die Aktionsausführung zuerst einen Frame aus einem LeRobot-Datensatz als Referenz übernehmen")
+        if not has_joint_reference(ref):
+            raise HTTPException(409, "Für die Aktionsausführung zuerst einen Frame aus einem LeRobot-Datensatz oder ein Aktionspaket als Referenz übernehmen")
         dataset_key = ref["datasetKey"]
         if dataset_key in {SIM_DATASET_KEY, PAI_CUBE_DATASET_KEY} and getattr(robot, "mode", "hardware") != "gazebo":
             raise HTTPException(409, "Gazebo-Demonstration darf nur im Gazebo-Modus ausgeführt werden")
         start_s = float(ref["demoStartS"])
         episode_index = int(ref.get("episodeIndex", 0))
-        if request.end_s <= start_s or request.end_s > demo_metadata(episode_index, dataset_key)["durationS"]:
-            raise HTTPException(422, "Endzeit muss nach dem Referenzframe und innerhalb des Videos liegen")
+        # The UI's episode length counts frames, one frame past the last row.
+        if request.end_s <= start_s or request.end_s > reference_duration(ref) + 0.05:
+            raise HTTPException(422, "Endzeit muss nach dem Referenzframe und innerhalb der Demonstration liegen")
         if not robot.connected:
             raise HTTPException(409, "SO-101 zuerst verbinden")
         if valid_match and (
@@ -1082,8 +1154,9 @@ def execute_action(request: ExecuteRequest) -> dict[str, Any]:
                       checkCollisions=request.check_collisions,
                       fromMatchedPose=result is not None)
         ignored: list[dict[str, Any]] = []
-        sent = execute_demo_segment(robot, result, demo_dataset_dir(dataset_key), start_s, request.end_s,
+        sent = execute_demo_segment(robot, result, None, start_s, request.end_s,
                                     episode_index=episode_index,
+                                    actions=reference_actions(ref, start_s, request.end_s),
                                     settle_grip=(dataset_key == PAI_CUBE_DATASET_KEY and robot.mode == "gazebo"),
                                     should_stop=robot_stop_event.is_set,
                                     on_preflight_complete=consume_match,

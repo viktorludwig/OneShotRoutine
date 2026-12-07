@@ -1,0 +1,68 @@
+{
+  "format": "oneshot-action/1",
+  "exportedAt": "2026-12-07T01:24:50+00:00",
+  "source": {
+    "dataset": "bottle1_20261130_001651",
+    "episodeIndex": 0,
+    "episodeDurationS": 56.1333,
+    "codebaseVersion": "v3.0"
+  },
+  "robot": {
+    "type": "so_follower",
+    "jointNames": [
+      "shoulder_pan.pos",
+      "shoulder_lift.pos",
+      "elbow_flex.pos",
+      "wrist_flex.pos",
+      "wrist_roll.pos",
+      "gripper.pos"
+    ],
+    "stateNames": [
+      "shoulder_pan.pos",
+      "shoulder_lift.pos",
+      "elbow_flex.pos",
+      "wrist_flex.pos",
+      "wrist_roll.pos",
+      "gripper.pos"
+    ]
+  },
+  "fps": 30,
+  "referenceS": 7.433333396911621,
+  "endS": 56.13333511352539,
+  "actionCount": 1462,
+  "referenceJoints": [
+    -18.549449920654297,
+    -82.4175796508789,
+    29.406593322753906,
+    73.010986328125,
+    -24.043956756591797,
+    41.78694152832031
+  ],
+  "prompt": "bottle",
+  "reference": {
+    "width": 640,
+    "height": 480,
+    "object": {
+      "x": 324,
+      "y": 72,
+      "width": 101,
+      "height": 311,
+      "areaPx": 20768,
+      "areaPercent": 6.76,
+      "centerX": 374.8,
+      "centerY": 236.1,
+      "confidence": 0.783,
+      "touchesBorder": false,
+      "borderContactFraction": 0.0
+    },
+    "segmentation": "YOLOE lokal (yoloe-26n-seg)",
+    "files": {
+      "mask": "reference/mask.png",
+      "object": "reference/object.png",
+      "frame": "reference/frame.jpg"
+    }
+  },
+  "files": {
+    "actions": "actions.parquet"
+  }
+}

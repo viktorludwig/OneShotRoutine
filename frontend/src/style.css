@@ -9,3 +9,4 @@
 .video-link-status{display:block;color:#9eacb9;font-size:11px;margin:-5px 0 12px}
 .collision-switch{white-space:normal}.collision-warning{color:#f3c27a}
 .prompt-warning{color:#f3c27a}.reference-confidence{font-size:12px;color:#a9e5c6;margin:10px 0 0}.reference-confidence b{font-family:'Space Grotesk',sans-serif}.reference-confidence.low{color:#f3c27a}
+.package-select{flex:1;min-width:190px;background:#0f151d;border:1px solid #34404e;color:#e6edf5;padding:9px 11px;border-radius:7px}
