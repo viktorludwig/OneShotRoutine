@@ -16,7 +16,7 @@ def prepare(source: Path, target: Path) -> None:
     # directory so mesh paths remain relative to so101/assets/.
     source = source.expanduser().absolute()
     if not source.is_file():
-        raise FileNotFoundError(f"SO-101-URDF fehlt: {source}")
+        raise FileNotFoundError(f"SO-101 URDF missing: {source}")
     robot = ET.parse(source).getroot()
     for mesh in robot.iter("mesh"):
         filename = mesh.get("filename")
@@ -79,7 +79,7 @@ def prepare(source: Path, target: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--urdf", type=Path, help="Pfad zum offiziellen LeRobot SO-101-URDF")
+    parser.add_argument("--urdf", type=Path, help="Path to the official LeRobot SO-101 URDF")
     parser.add_argument("--output", type=Path, default=ROOT / "sim/generated/so101_gazebo.urdf")
     args = parser.parse_args()
     if args.urdf:
@@ -88,7 +88,7 @@ def main() -> None:
         matches = list((ROOT / ".model-cache/huggingface/hub/datasets--lerobot--robot-urdfs")
                        .glob("snapshots/*/so101/so101_new_calib.urdf"))
         if not matches:
-            parser.error("LeRobot-URDF nicht im Cache; --urdf angeben")
+            parser.error("LeRobot URDF not in the cache; pass --urdf")
         source = matches[0]
     prepare(source, args.output)
     print(args.output.resolve())

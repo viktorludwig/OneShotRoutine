@@ -1,19 +1,90 @@
-# OneShot Visual Compare
+<div align="center">
 
-Kleine lokale React/FastAPI-App für den Vergleich eines Trainingsframes mit der SO-101-Kamera oder einem Testvideo. YOLOE Nano findet den Gegenstand per Textprompt im Startbild; SAM 2.1 Tiny verfolgt seine Maske über die weiteren Frames. Die App zeigt Objektfläche, Bounding Box, normierte Objektansichten, Masken-IoU, LPIPS-Abstand und das Verhältnis der unnormierten Objektgrößen. Nach explizitem Verbinden und Starten kann sie den SO-101 bewegen.
+# OneShotRoutine
 
-## Starten
+**Teach a robot arm a task once. It finds the object again with its wrist camera and repeats the motion from there.**
 
-Python 3.10+ und Node.js 20+ werden benötigt. Im Projektverzeichnis:
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Node.js 20+](https://img.shields.io/badge/node-20%2B-339933?logo=node.js&logoColor=white)
+![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/frontend-React%2019-61DAFB?logo=react&logoColor=black)
+![Robot: SO-101](https://img.shields.io/badge/robot-SO--101%20%7C%20XLeRobot-orange)
+
+</div>
+
+OneShotRoutine turns a single [LeRobot](https://github.com/huggingface/lerobot) teleoperation recording into a reusable skill. You pick one frame of the demonstration that shows the object. Later, with the object somewhere else, the arm searches with its wrist camera until it sees the object the way it did in that frame. Then it replays the recorded motion relative to where it found it.
+
+It needs no training run, no 3D model of the object and no camera calibration. It runs on a Raspberry Pi 5.
+
+```mermaid
+flowchart LR
+    A[One demonstration<br/>LeRobot dataset] --> B[Pick the reference frame<br/>and mark the object]
+    B --> C[Action package<br/>~100 KB]
+    C --> D[Visual pose search<br/>wrist camera]
+    D --> E[Relative replay<br/>IK-planned, collision-checked]
+```
+
+## Contents
+
+- [Features](#features)
+- [Hardware](#hardware)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [How it works](#how-it-works)
+- [Configuration](#configuration)
+- [Simulation](#simulation)
+- [Project structure](#project-structure)
+- [Development](#development)
+- [Safety](#safety)
+- [Limitations](#limitations)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
+
+## Features
+
+- **One-shot**: a single demonstration is the whole training set.
+- **Open-vocabulary object selection**: describe the object in words, or draw a box around it when words fail (transparent lids, unusual parts). From then on, [YOLOE](https://docs.ultralytics.com/models/yoloe/) finds it by its appearance (a visual embedding), not by the text.
+- **Visual pose search**: visual servoing with a staged search that compares the live view with the reference frame. It uses mask position, size, outline shape, image rotation, overlap (IoU) and perceptual similarity (LPIPS).
+- **Relative replay**: the motion is re-planned with inverse kinematics around the pose where the object was found. Every step is checked for joint limits, joint jumps and self-collisions before the first command is sent.
+- **Pick and place**: two marks in the export say how long the arm follows the found object and from when it returns to the place of the demonstration.
+- **Portable action packages**: export one action with its reference frame and search limits as a small folder. Search and replay need neither the video nor the dataset.
+- **Two-arm support** for [XLeRobot](https://github.com/Vector-Wangel/XLeRobot): it detects which arms move in a recording and searches with the right wrist camera.
+- **Browser UI**: live mask overlay, search criteria with limits, an export dialog with a timeline, and a status bar that explains every disabled button.
+- **Gazebo mode**: a simulated SO-101 with a wrist camera for testing without hardware.
+- **Diagnostics**: every joint command, measurement and search decision goes to a JSON Lines log.
+
+## Hardware
+
+| | Tested with |
+|---|---|
+| Arm | [SO-101](https://github.com/TheRobotStudio/SO-ARM100) follower (single arm) or XLeRobot (two SO-101 arms) |
+| Camera | USB wrist camera on the gripper, 640×480 |
+| Computer | Raspberry Pi 5 (4 GB, CPU only), macOS on Apple Silicon |
+| Demonstrations | LeRobot datasets recorded with a leader arm |
+
+A GPU is not required. On the Raspberry Pi, a YOLOE frame takes about 1.3 s. YOLOE can optionally run on another machine (see [`YOLOE_URL`](#configuration)).
+
+## Quick start
+
+Requirements: Python 3.10+, Node.js 20+, and a calibrated SO-101 follower if you want to move a real arm.
 
 ```bash
+git clone https://github.com/viktorludwig/OneShotRoutine.git
+cd OneShotRoutine
+
+# Settings: ports, URLs and device paths
+cp .env.example .env
+
+# Backend
 python3 -m venv .app-venv
 source .app-venv/bin/activate
 pip install -r backend/requirements.txt
 uvicorn backend.app:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 5
 ```
 
-In einem zweiten Terminal:
+In a second terminal:
 
 ```bash
 cd frontend
@@ -21,192 +92,195 @@ npm install
 npm run dev
 ```
 
-Die Oberfläche ist unter <http://127.0.0.1:5173> erreichbar. Vite und FastAPI lauschen nur auf `127.0.0.1`. Beim ersten Segmentieren lädt YOLOE das Nano-Modell (etwa 11 MB) und für neue Textprompts einen Textencoder (etwa 242 MB). SAM 2.1 Tiny lädt beim ersten Aktivieren seine Gewichte (etwa 149 MB). LPIPS lädt beim ersten Vergleich die SqueezeNet-Gewichte. Die Gewichte liegen in `.model-cache`.
+Open <http://127.0.0.1:5173>.
 
-### YOLOE auf einem Server
-
-Mit `YOLOE_URL` läuft die YOLOE-Inferenz auf einem Server statt lokal, zum Beispiel:
+The robot itself is driven by a separate worker process that needs LeRobot with the Feetech and kinematics extras:
 
 ```bash
-YOLOE_URL=http://192.168.178.30:8000/predict uvicorn backend.app:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 5
+pip install 'lerobot[feetech,placo-dep]>=0.7'
 ```
 
-Der Server muss `POST /predict` mit den Multipart-Feldern `file` (Bild), `prompts` und `conf` anbieten und `{"detections": [{"confidence": …, "segments": {"x": […], "y": […]}}]}` zurückgeben; die Umrisse sind Pixelkoordinaten des gesendeten Bildes. Die Adresse darf auch ohne `/predict` angegeben werden. Ohne `YOLOE_URL` läuft YOLOE lokal. Wo YOLOE gerade läuft, steht in der Oberfläche unter dem SO-101-Bild und in `/api/status` (`segmentation`). Ist der Server nicht erreichbar, antworten die Bild-Endpunkte mit HTTP 503 und einer Meldung. Im Labortest am 1.12. brauchte der Server etwa 1,1–1,4 s pro Bild, das lokale Nano-Modell etwa 35 ms.
+Install it into `.app-venv`, or into a separate environment that you point to with `LEROBOT_PYTHON`.
 
-Bei Tests mit dem realen Roboter FastAPI ohne `--reload` starten, damit Codeänderungen die Verbindung nicht mitten in einer Bewegung neu starten. Für reine Entwicklungsarbeit kann `--reload` ergänzt werden; der MJPEG-Endpunkt endet spätestens nach zehn Sekunden, damit ein Reload nicht unbegrenzt auf einen alten Stream wartet.
+> [!NOTE]
+> Model weights are downloaded on first use into `.model-cache/`:
+>
+> | Model | Size |
+> |---|---|
+> | YOLOE 26s | ~30 MB |
+> | Text encoder | ~242 MB |
+> | LPIPS SqueezeNet | small |
+> | SAM 2.1 Tiny | ~149 MB, optional |
+>
+> The SO-101 URDF comes from [`lerobot/robot-urdfs`](https://huggingface.co/datasets/lerobot/robot-urdfs).
 
-Für denselben macOS-arm64-/Python-3.14-Stand gibt es einen Snapshot der installierten Python-Pakete unter `backend/requirements.macos-arm64-py314.lock`. Er pinnt Versionen, enthält aber keine Wheel-Hashes oder Modellgewichte. Die allgemeine `requirements.txt` bleibt für andere Plattformen offen.
+Platform-specific notes for the Raspberry Pi, macOS and remote access are in [docs/installation.md](docs/installation.md).
 
-Die App verwendet `.app-venv` für FastAPI und Bildmodelle. Die Roboterkomponente läuft als separater Prozess in `tele-test/.venv` mit LeRobot 0.7 und `placo`:
+## Usage
+
+### 1. Record a demonstration
+
+Record a task with LeRobot as usual, for example lifting a bottle or opening a lid ([commands](docs/recording.md)). Datasets in LeRobot's recording folder (`HF_LEROBOT_HOME`, default `~/.cache/huggingface/lerobot`) appear in the app automatically.
+
+### 2. Choose the reference frame and the object
+
+In the **Training frame** card:
+
+1. Choose **Raw dataset**, then the recording and the episode, and click **Load demo video**.
+2. Scrub to a moment shortly before the arm acts on the object. The object should be clearly visible in the wrist camera there.
+3. Enter a short English description in **Text description** (e.g. `white coffee grinder`) and click **Apply object**. If YOLOE cannot find it by name, switch to **Bounding box**, click **Draw bounding box**, drag a box around the object and click **Use this box**.
+
+Check the mask overlay. The search compares everything against this mask.
+
+### 3. Export an action package (recommended)
+
+Click **Export as action package …**. The dialog plays the episode, marks the reference frame and the action end on a timeline, and lets you set:
+
+- the end of the action (**End action here**),
+- the search limits (IoU, LPIPS, size error, search radius, roll),
+- **What the arm follows**: **Object held from** and **At the fixed place from** for pick-and-place tasks,
+- the package name.
+
+Packages are written to `exports/<name>` and appear under **Action package**. See [docs/action-packages.md](docs/action-packages.md) for the format and the command-line exporter.
+
+### 4. Search and execute
+
+1. Load the package under **Action package** and click **Load package**. The app connects the arms that move in the recording and opens the searching arm's wrist camera.
+2. Click **Load reference pose**. The arm drives to the joint pose of the reference frame.
+3. Place or move the object, then click **Search pose**. The **Search criteria** card shows each measurement against its limit.
+4. When the search has found the view, click **Execute action**.
+
+**Stop** interrupts any motion after the current step.
+
+## How it works
+
+1. **Segmentation.** YOLOE segments the object in every frame using a visual prompt embedding computed from the reference mask. With a GPU, SAM 2.1 Tiny can fill in frames where YOLOE misses the object. Each measurement is the median of three frames.
+2. **Comparison** (`backend/vision/visual_matching.py`). The live mask is compared with the reference mask:
+
+   | Metric | What it measures |
+   |---|---|
+   | Centroid offset | Where the object sits in the image, relative to its place in the reference frame (not the image centre) |
+   | Size ratio | Apparent size, from the mask area |
+   | Mask IoU | Overlap of the masks as they lie |
+   | Shape IoU and image rotation | Outline similarity with position, size and rotation taken out |
+   | LPIPS | Perceptual distance of the size-normalised object crops |
+
+3. **Staged search** (`backend/search/staged_search.py`). It repeats cycles of three stages:
+   - **Focus and depth**: visual servoing on the image Jacobian. Step sizes and object distance are learned online.
+   - **Perspective**: an orbit up and down around the estimated object centre.
+   - **Turn**: the wrist turns by the measured image rotation, only when position and outline already fit.
+
+   A view within all limits is confirmed by repeated measurements, allowing for their measured noise. Without a match, the arm returns to the best measured pose.
+4. **Relative replay** (`backend/robots/so101/replay_planning.py`). Every recorded action is transformed to `T_target = T_found · T_demo_start⁻¹ · T_demo_action` and re-solved with IK. A beam planner keeps several IK solutions per frame and picks a continuous, collision-free path. Joint-limit or reachability problems stop the replay before the first command.
+
+Details, design decisions and the measurements behind the defaults are in [docs/how-it-works.md](docs/how-it-works.md).
+
+## Configuration
+
+All ports, URLs and device paths live in a `.env` file in the repository root. Copy [`.env.example`](.env.example), which lists every setting with its default. Variables set in the shell take precedence, and empty values mean "use the default". Backend, robot worker, Gazebo gateway, scripts and the frontend dev server all read the same file.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BACKEND_URL` | `http://127.0.0.1:8000` | Where the frontend dev server forwards `/api`; must match the uvicorn `--host`/`--port` |
+| `FRONTEND_HOST` / `FRONTEND_PORT` | `127.0.0.1` / `5173` | Frontend dev server; `0.0.0.0` makes it reachable on the network |
+| `FRONTEND_ORIGINS` | `http://localhost:5173,…` | Browser origins allowed to call the backend directly |
+| `SO101_FOLLOWER_PORT` | last used | Serial port of a single SO-101 follower |
+| `XLEROBOT_LEFT_PORT` / `_RIGHT_PORT` / `_LEADER_PORT` | `/dev/arm_left` / `/dev/arm_right` / `/dev/arm_leader` | XLeRobot device links |
+| `XLEROBOT_LEFT_ID` / `_RIGHT_ID` / `_LEADER_ID` | `follower_left` / `follower` / `leader` | LeRobot calibration ids |
+| `LEROBOT_PYTHON` | auto | Python interpreter with LeRobot installed, used for the robot worker |
+| `CAMERA_LINK_PREFIX` | `/dev/camera_` | Named udev links of the wrist cameras, e.g. `/dev/camera_right` |
+| `SO101_CAMERA_INDEX` / `SO101_CAMERA_DEVICE` | `0` / – | OpenCV index or camera link name of the wrist camera |
+| `SO101_CAMERA_WIDTH` / `SO101_CAMERA_HEIGHT` | `640` / `480` | Camera resolution; must match the recording's aspect ratio |
+| `SO101_TOOL_TO_CAMERA` | – | Measured 4×4 transform from `gripper_frame_link` to the camera's optical frame (JSON) |
+| `SO101_RELATIVE_PLACE` | off | `1`: replay the whole motion relative to the object, including the put-down |
+| `SO101_REPLAY_SOURCE` | `follower` | `leader`: replay the leader's poses with the sag correction instead of the follower's path plus the leader's lead |
+| `YOLOE_MODEL` | `yoloe-26s-seg` | YOLOE weights, e.g. `yoloe-26n-seg` (faster, less accurate) |
+| `YOLOE_URL` | – | Run YOLOE on a server instead of locally (`POST /predict`, text prompts only) |
+| `SAM2_FALLBACK` | `auto` | `auto`: SAM 2 only with a GPU (MPS/CUDA); `on`/`off` forces it |
+| `HF_LEROBOT_HOME` | `~/.cache/huggingface/lerobot` | LeRobot recording folder |
+| `LEROBOT_DATASET_DIR` / `LEROBOT_DATASET_KEY` | – | Optional default dataset and its name in the list |
+| `LEROBOT_DATASET_ROOTS` | – | Additional dataset folders (`:`-separated) |
+| `ACTION_PACKAGES_DIR` | `exports` | Where action packages are stored |
+| `GAZEBO_BRIDGE_URL` | `http://127.0.0.1:8765` | Gazebo gateway address; the gateway listens on its port |
+
+Relative paths count from the repository root.
+
+## Simulation
+
+OneShotRoutine can drive a simulated SO-101 in Gazebo Harmonic with ROS 2 Jazzy. A small gateway (`backend/robots/so101/gazebo_gateway.py`) forwards joint states, trajectory commands and the wrist camera image. Two example worlds are included:
+
+- a spray bottle scene,
+- a cube scene based on the [ROS Physical AI demos](https://github.com/ros-physical-ai/demos).
+
+Setup for Ubuntu and macOS is described in [docs/simulation.md](docs/simulation.md).
+
+## Project structure
+
+```text
+backend/
+  app.py            FastAPI application
+  api/              HTTP endpoints (camera, reference, demos, robot, search, execute, status)
+  vision/           camera, YOLOE / SAM 2, image analysis and comparison
+  search/           staged search, visual servoing, measurements
+  demos/            LeRobot datasets, action packages, exporter
+  robots/so101/     SO-101 worker process: hardware, Cartesian motion, replay planning, Gazebo
+  tests/            unit tests
+frontend/           React + Vite user interface
+scripts/            teleoperation and recording for two arms, calibration conversion
+sim/                Gazebo worlds and generators
+docs/               installation, recording, internals, experiment log, action packages, simulation
+```
+
+The robot runs in its own process (`robots/so101/worker.py`), started by `bridge.py` with the LeRobot interpreter. That way the app and LeRobot may use different Python environments.
+
+## Development
 
 ```bash
-uv pip install --python tele-test/.venv/bin/python 'lerobot[feetech,placo-dep]'
+# Backend tests
+.app-venv/bin/python -m unittest discover -s backend/tests -t .
+
+# Frontend type check and production build
+cd frontend && npm run build
 ```
 
-Das offizielle SO-101-URDF samt Meshes wird beim ersten Verbinden aus [`lerobot/robot-urdfs`](https://huggingface.co/datasets/lerobot/robot-urdfs) in `.model-cache/huggingface` geladen; es ist im aktuellen Projektcache bereits vorhanden. Die bestehende LeRobot-Kalibrierung bleibt am ursprünglichen Pfad (standardmäßig `~/.cache/huggingface/lerobot/calibration/robots/so_follower/follower.json` für die ID `follower`); `HF_LEROBOT_CALIBRATION` kann das übergeordnete Kalibrierungsverzeichnis vorgeben. Mit `LEROBOT_PYTHON`, `LEROBOT_DATASET_DIR`, `LEROBOT_DATASET_KEY` und optional `urdf_path` im Verbindungs-API lassen sich weitere Pfade ändern. Der letzte erfolgreich verbundene Follower-Port wird in `.runtime/connection.json` gespeichert und beim nächsten Start vorgeschlagen; `SO101_FOLLOWER_PORT` hat Vorrang.
+Run the backend without `--reload` while a real arm is connected. A reload restarts the robot worker and releases the motor torque.
 
-## Gazebo ohne Hardware
+Motion and search diagnostics are written to `.runtime/motion-diagnostics.jsonl` and served at `/api/robot/diagnostics`.
 
-Die App kann statt des Followers einen simulierten SO-101 und seine Wrist-Kamera verwenden. Der Adapter erwartet Gazebo Sim mit ROS 2, `gz_ros2_control`, `/joint_states`, einen aktiven `JointTrajectoryController` für die sechs SO-101-Gelenke und ein nach ROS 2 gebrücktes Wrist-Kamerabild. Die lokale Bridge in `backend.gazebo_ros_gateway` liefert diese ROS-Daten an FastAPI; die Posesuche und die separate Aktionsausführung bleiben dieselben. Das Beispiel in `sim/` erzeugt aus dem offiziellen LeRobot-URDF ein Gazebo-Modell mit Controller und Wrist-Kamera sowie eine einfache Welt mit einer roten Spray-Platzhalterflasche. Die Wrist-Kamerapose orientiert sich an [veröffentlichten Kalibrierwerten](https://github.com/dhruvilmahidhariya/so101_ros2) eines modifizierten SO-101. Im Gazebo-Modus wird dieser Platzhalter anhand seiner roten Farbe segmentiert; bei echter Kamera bleibt YOLOE zuständig. Kamerapose und Objekt sind nur ein Startpunkt für den Simulationstest; ein Bildabgleich mit einem real aufgenommenen Spray kann wegen des Darstellungsunterschieds scheitern.
+## Safety
 
-### Würfelbeispiel mit Wrist-Video
+> [!WARNING]
+> This software moves a physical robot arm.
+>
+> - Keep the workspace clear and a hand near the power switch.
+> - **Stop** ends any motion after its current step. A motion also stops when a servo nears its own overload or temperature limit.
+> - The collision check covers the arm's own links only. It does not know the table, the object or other arms.
+> - Restarting the backend or disconnecting releases the motor torque: hold the arm, or it will drop.
+> - `npm run dev:lan` (or `FRONTEND_HOST=0.0.0.0`) lets anyone on your network open the UI and move the robot. Use it only on a trusted network.
 
-Unter `ROS PAI · Würfel (Wrist)` steht Episode 0 aus [rospai_sim_arm101_place_cubes_on_tray](https://huggingface.co/datasets/francocipollone/rospai_sim_arm101_place_cubes_on_tray) zur Verfügung. Die App verwendet nur die ersten 13 Sekunden des Wrist-Videos und die zugehörigen Aktionen; der statische Kamerastream wird nicht benötigt. Der Referenzzeitpunkt ist zunächst 3,0 s, das Aktionsende zunächst 6,0 s. Die Welt stammt aus [ros-physical-ai/demos](https://github.com/ros-physical-ai/demos/blob/main/pai_description/world/so_arm_table.sdf), das Roboter-Xacro und die Wrist-Kamerapose aus demselben Projekt. Zum erneuten Erzeugen der lokalen Dateien die beiden Quellprojekte unter `.model-cache/ros_pai_source/demos` und `.model-cache/ros_pai_source/ros2_so_arm` ablegen und ROS 2 laden:
+## Limitations
 
-```bash
-git clone https://github.com/ros-physical-ai/demos .model-cache/ros_pai_source/demos
-git clone https://github.com/ros-physical-ai/ros2_so_arm .model-cache/ros_pai_source/ros2_so_arm
-.app-venv/bin/python -m sim.prepare_pai_cube
-gz sim -r -s sim/generated/pai_cube_world.sdf
-ros2 run robot_state_publisher robot_state_publisher sim/generated/so_arm101_pai_cube.urdf
-ros2 run ros_gz_sim create -world pai_world -file sim/generated/so_arm101_pai_cube.urdf -name so101 -x 0 -y 0 -z 0
-ros2 run controller_manager spawner joint_state_broadcaster -c /controller_manager
-ros2 run controller_manager spawner so101_controller -c /controller_manager
-ros2 run ros_gz_bridge parameter_bridge '/so101/wrist/image_raw@sensor_msgs/msg/Image[gz.msgs.Image'
-/Library/Frameworks/Python.framework/Versions/3.11/bin/python3 -m backend.gazebo_ros_gateway --joint-suffix _joint
-```
+- **Robot:** the SO-101 has five joints. A purely horizontal orbit around the object is not possible while the object stays at its place in the image.
+- **Speed:** on a Raspberry Pi a measurement takes several seconds, so a search takes one to a few minutes.
+- **LPIPS:** sensitive to lighting and background changes. Adjust its limit per task.
+- **Objects at the image edge:** the size estimate is less accurate when the object is cut off by the edge.
+- **Two arms:** they may take turns in a recording, but must not move at the same time. Only the searching arm is aligned visually.
 
-Gazebo, Publisher, Bridge und Gateway laufen in separaten Terminals. Das erzeugte URDF enthält nur den Wrist-Sensor und verwendet die veröffentlichte Wrist-Kameramontage `(0, 0,065, −0,03)` m. Die veröffentlichte Welt benötigt für `gz_ros2_control` ein zusätzliches Physics-Plugin; der Generator ergänzt es und deaktiviert die teure globale Beleuchtung. Der kleine rote Würfel ist in der veröffentlichten Welt **25 × 25 × 25 mm** groß; Kollisions- und Sichtgeometrie bleiben im erzeugten SDF unverändert. **Die Szenen-Startposen sind nicht nachweislich identisch:** Die sechs Gelenk-Startwerte stammen aus Episode 0 bei 3,0 s; die Roboterbasis steht hier bei X=0 statt beim X=0,38-m-Standard des veröffentlichten Launch-Files. Der Datensatz enthält keine episode-spezifische Weltdatei oder exakte Würfelpose. Deshalb wurde der kleine Würfel anhand der segmentierten 3-s-Wrist-Ansicht auf `(0,22, 0,11, 0,41)` m angenähert. `pai_cube_world.sdf` versetzt ihn für den Suchtest um 2 cm in X; `pai_cube_world_reference.sdf` enthält diese angenäherte Ausgangsposition. Die visuelle Kalibrierung beweist keine identische 3D-Startszene. Das Dataset verarbeitet die 640×480-Wrist-Kamera durch direktes Skalieren auf 480×480; der Live-Stream zeigt bei dieser Referenz dieselbe Bildgröße.
+## Contributing
 
-Die Kameraansicht zeigt nur den jeweils verarbeiteten Kameraframe. Bei erfolgreicher Segmentierung wird die Maske direkt in diesen Frame eingezeichnet; bei fehlender Maske bleibt das Kamerabild sichtbar. Mit SAM 2 wird höchstens ein Frame pro Sekunde verarbeitet.
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Bug reports with a short description and the relevant lines from `.runtime/motion-diagnostics.jsonl` help most.
 
-Die Webapp erlaubt einen XYZ-Suchradius von 0,5–6 cm (Standard 3 cm) und einen Rollradius von 0 oder ±2–30° (Standard ±15°). Die Suche verwendet standardmäßig Masken-IoU ≥ 0,90 sowie das eingestellte LPIPS- und Größenlimit. Der größte relative Fehler bestimmt die nächste Bewegungsart. Roll-Proben zählen zum selben Budget von zehn Messungen. Im früheren Gazebo-Test mit absichtlich strengem LPIPS-Limit 0,03 sank LPIPS durch etwa +2° Roll von 0,060 auf 0,042; weil das Limit unerreicht blieb, gab die Suche auch nach zehn Versuchen keine Aktion frei. Ein Treffer wird mit einem zweiten Bild bestätigt. Nach zehn Versuchen ohne bestätigten Treffer bleibt die Aktion gesperrt. Im lokalen Test mit 2 cm Würfelversatz stieg die IoU in drei Versuchen von 0,218 über 0,366 auf **0,949**; der Schwerpunktabstand sank auf **0,44 %**. Danach wurden die 151 Demo-Aktionen aus Sekunde 3–6 relativ zur gefundenen Pose ausgeführt. Beim Schließen wartet Gazebo, bis der gemessene Greiferwinkel stabil ist; ein Kontakt kann den vollständig geschlossenen Winkel verhindern. Der Würfel stieg dabei von etwa **z=0,405 m auf z=0,496 m** und blieb auch bei einer späteren Messung erhöht. Das belegt diesen lokalen Griff, nicht die Übereinstimmung mit der unbekannten Original-Würfelpose oder die Erfolgsquote in anderen Szenen.
+## License
 
-**Letzte Konfiguration laden & verbinden** stellt die zuletzt im Browser gewählten Verbindungsdaten, Demo-Episode, Video-URL, Kamera und Suchparameter wieder her und verbindet erneut. Eine laufende Roboteraufgabe wird dabei gestoppt und ihre Freigabe abgewartet; die Oberfläche zeigt den jeweiligen Schritt und meldet Zeitüberschreitungen. Das Video wird erst nach der Roboterverbindung geladen, damit ein langsamer Download sie nicht aufhält. Auch normales **Verbinden** startet die SO-101-Kamera mit dem gewählten Index. Ein lokal ausgewähltes Video ohne Zuordnung zu einem bekannten Datensatz muss der Browser nach einem Neustart erneut auswählen lassen. Bei drei XYZ-Zielen ohne messbare Bewegung meldet die Suche einen blockierten Suchweg als erfolglosen Versuch; sie gibt die Demo-Aktion dabei nicht frei. Die Suche probiert derzeit XYZ, radiale Ansichten und Wrist-Roll, aber keine unabhängige Yaw-Drehung.
+OneShotRoutine is licensed under the [Apache License 2.0](LICENSE).
 
-### Gelenksprünge beim relativen Abspielen
+Third-party components keep their own licenses. In particular, [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE) is licensed under AGPL-3.0. Check whether that affects how you distribute or deploy a system built on OneShotRoutine.
 
-Der LeRobot-Adapter begrenzt jeden Gelenkbefehl auf 8 Einheiten Abstand zum vorherigen Befehl (Arm: Grad; Greifer: dessen Kommandowert). Vor der Ausführung wird nun der **gesamte relative Demoabschnitt** geplant. Pro Frame bleiben mehrere IK-Lösungen im Kandidatenpfad; die Auswahl berücksichtigt die Gelenkbewegung über alle Frames. Übergänge werden an Zwischenposen auf Gelenkgrenzen, Endeffektorpfad und neue Selbstkollisionen zwischen nicht benachbarten Gliedern geprüft. Größere, gültige Übergänge werden in Befehle mit je höchstens 8 Einheiten zerlegt und beim Abspielen zeitlich gestreckt. Gibt es keinen gültigen Pfad, wird vor dem ersten Aktionsbefehl mit Aktionsnummer und Ursache abgebrochen. Nach einem reinen Planungsfehler bleibt der visuelle Treffer für einen erneuten Versuch erhalten. Die URDF-Prüfung enthält keine Kollisionen mit Tisch und Objekt; deren Geometrie müsste für eine vollständige Kollisionsprüfung ebenfalls in den Planer aufgenommen werden.
+## Acknowledgements
 
-Die IK bevorzugt zunächst eine genaue Ausrichtung. Verfehlt diese Lösung die Zielposition um mehr als 5 mm, versucht sie niedrigere Orientierungsgewichte und behält nur Lösungen, die weiterhin innerhalb von 5 mm Position und 20° Ausrichtung liegen. Ein Fehler „Zielpose nicht erreichbar“ bezeichnet daher die vollständige **Endeffektorpose** an dieser Aktion und beweist allein nicht, dass das Objekt außerhalb der Reichweite liegt. Die Fehlermeldung enthält bei einem solchen Abbruch Positions- und Winkelfehler der besten geprüften Lösung.
-
-Beim 3–6-s-Würfelabschnitt lief die vollständige Vorplanung von der Gazebo-Startpose und einer gefundenen Pose durch. Der früher gemeldete 8,5°-Schritt am Ellbogen von Aktion 139 erfordert damit keine manuell angepasste Toleranz mehr. Der zuvor getestete 3–6-s-Abschnitt führte 151 Aktionen aus und hob `cube_small` etwa 9,1 cm an.
-
-### Würfelposition von Hand ändern
-
-Die editierbare Szene liegt in `sim/pai_cube/world.sdf`. Im Modell `<model name="cube_small">` bestimmt `<pose>x y z roll pitch yaw</pose>` die Würfelpose in **Metern und Radiant**. Beispiel: `<pose>0.22 0.11 0.41 0 0 0.06</pose>`. `sim/prepare_pai_cube.py` übernimmt diese Pose als Referenz und addiert für `sim/generated/pai_cube_world.sdf` den Testversatz von **+0,02 m in X**. `sim/generated/pai_cube_world_reference.sdf` enthält die Pose ohne Versatz.
-
-Nach einer Änderung die Welt mit `.app-venv/bin/python -m sim.prepare_pai_cube` neu erzeugen und Gazebo mit der generierten Welt neu starten. Der Button **Arm und Würfel zurücksetzen** lädt zuerst die Gelenkpose des gewählten Referenzframes und setzt danach `cube_small` auf die Pose aus `sim/generated/pai_cube_world.sdf`. Änderungen direkt in der generierten Datei funktionieren für den laufenden Reset, werden aber beim nächsten Generieren überschrieben. Der Button setzt nur beim Datensatz **ROS PAI · Würfel (Wrist)** auch den Würfel zurück.
-
-Der Button **Würfel zufällig versetzen** erscheint nur bei diesem Gazebo-Datensatz. Er setzt `cube_small` auf eine zufällige Position 1–3 cm in X/Y-Richtung von der Startpose aus `sim/generated/pai_cube_world.sdf` entfernt; die Höhe und Drehung bleiben gleich. Der Versatz wird angezeigt und ein alter Posentreffer verworfen. Für einen neuen Versuch die Reihenfolge **Arm und Würfel zurücksetzen → Würfel zufällig versetzen → Pose suchen → Aktion ausführen** verwenden. Das SDF auf der Festplatte wird durch den Button nicht geändert.
-
-### Installation auf Apple Silicon
-
-Für die Simulation mit ROS 2 Jazzy wird **Gazebo Harmonic** verwendet. Ein [Community-Homebrew-Paket für ROS 2 Jazzy](https://github.com/idesign0/homebrew-ros2) enthält laut Anbieter auch Harmonic, `ros_gz_bridge` und `gz_ros2_control`. Es verlangt [Python 3.11 von python.org](https://www.python.org/downloads/macos/) unter `/Library/Frameworks/Python.framework/Versions/3.11/`; Homebrew-Python ersetzt diesen Interpreter für das Paket nicht. Nach der Python-Installation:
-
-```bash
-brew tap idesign0/ros2
-brew tap osrf/simulation
-brew trust idesign0/ros2
-brew trust osrf/simulation
-brew install ros2-jazzy
-/Library/Frameworks/Python.framework/Versions/3.11/bin/python3 -m pip install empy==3.3.4 lark==1.1.1 catkin_pkg netifaces osrf-pycommon PyYAML packaging psutil typeguard jinja2 lxml numpy argcomplete typing_extensions filelock
-source "$(brew --prefix)/opt/ros2-jazzy/setup.zsh"
-ros2 --help
-gz sim --help
-```
-
-Das Paket ist ein Drittanbieter-Build. Auf dem hier geprüften Rechner starten ROS 2 Jazzy und Gazebo Harmonic nach Installation des Python-3.11-Frameworks von python.org. Ein Python-3.11-Interpreter aus `uv` genügt dafür nicht, weil Gazebo die Framework-Bibliothek direkt lädt. Die Beispielwelt und das erzeugte Roboter-URDF wurden mit `gz sdf -k` geprüft. Falls `gz sim` einen Ruby-/DYLD-Ladefehler meldet, vor dem ROS-Setup `export PATH="$(brew --prefix ruby)/bin:$PATH"` setzen. Der [offizielle ROS-2-Weg für macOS](https://docs.ros.org/en/jazzy/Installation/Alternatives/macOS-Development-Setup.html) ist ein Build aus dem Quellcode. Gazebo allein lässt sich auch [offiziell per Homebrew](https://gazebosim.org/docs/all/install_osx/) installieren; dessen aktuelles Jetty-Paket passt jedoch nicht automatisch zu Jazzy/Harmonic. Für die reproduzierbarste Kombination eignet sich Ubuntu 24.04 mit ROS 2 Jazzy und Gazebo Harmonic.
-
-### Beispielsimulation starten
-
-Auf Ubuntu werden ROS 2 Jazzy, `ros-jazzy-ros-gz`, `ros-jazzy-gz-ros2-control` und `ros-jazzy-ros2-controllers` benötigt. Unter macOS das ROS-2-Setup vor jedem der folgenden ROS-/Gazebo-Terminals laden. Im Projektverzeichnis zuerst das Gazebo-URDF vorbereiten:
-
-```bash
-.app-venv/bin/python sim/prepare_gazebo.py
-```
-
-Dann in getrennten Terminals (jeweils im Projektverzeichnis und mit geladenem ROS-2-Setup):
-
-```bash
-gz sim -r sim/world.sdf
-```
-
-Auf macOS Gazebo stattdessen gemäß [Gazebo-Anleitung](https://gazebosim.org/docs/harmonic/) mit Server und GUI in zwei Terminals starten: `gz sim -r -s sim/world.sdf` und `gz sim -g`. Danach den Arm spawnen und die Controller aktivieren:
-
-```bash
-ros2 run ros_gz_sim create --world oneshot --file "$PWD/sim/generated/so101_gazebo.urdf" --name so101 --z 0.75
-```
-
-In einem weiteren Terminal den `robot_description`-Publisher laufen lassen. `gz_ros2_control` wartet auf dieses Topic, bevor der Controller-Manager verfügbar wird:
-
-```bash
-ros2 run robot_state_publisher robot_state_publisher sim/generated/so101_gazebo.urdf
-```
-
-Danach die Controller aktivieren:
-
-```bash
-ros2 run controller_manager spawner joint_state_broadcaster -c /controller_manager
-ros2 run controller_manager spawner so101_controller -c /controller_manager
-```
-
-Kamerabild von Gazebo nach ROS 2 übertragen und das lokale Gateway starten (separate Terminals):
-
-```bash
-ros2 run ros_gz_bridge parameter_bridge '/so101/wrist/image_raw@sensor_msgs/msg/Image[gz.msgs.Image'
-```
-
-```bash
-python3 -m backend.gazebo_ros_gateway
-```
-
-Auf macOS für den Gateway-Prozess den Python-3.11-Interpreter des ROS-Pakets verwenden: `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3 -m backend.gazebo_ros_gateway`. Mit `ros2 topic echo /joint_states --once`, `ros2 topic echo /so101/wrist/image_raw --once` und `ros2 control list_controllers` prüfen, ob Zustände, Bild und beide Controller ankommen. Danach FastAPI und React wie oben in ihren **eigenen** Python-/Node-Umgebungen starten. In der App **Gazebo / ROS 2** wählen, mit `http://127.0.0.1:8765` verbinden und **Gazebo-Aktionsdemo** als Datensatz wählen. Bei Sekunde 1 den Frame übernehmen, **Referenzpose laden**, **Pose suchen** und nach Treffer **Aktion ausführen** klicken. Der [Test mit Gazebo-Wrist-Video, 2 cm Objektversatz und 21 ausgeführten Aktionen](examples/README.md) enthält Video, Messwerte und Wiederholungsanleitung. Mit `python3 -m sim.set_spray_offset --cm 2` lässt sich der Spray in der laufenden Gazebo-Welt gezielt verschieben; `--cm 0` stellt ihn zurück. Die Referenz muss aus genau derselben Kamerakonfiguration stammen.
-
-## Aktionspakete (ohne Video)
-
-Für den Einsatz auf einem anderen Rechner lässt sich eine einzelne Aktion aus einem LeRobot-Datensatz als kleines Paket (etwa 100 KB) exportieren:
-
-```bash
-.app-venv/bin/python -m backend.export_action tele-test/bottle1_20261130_001651 exports/bottle1_lift --reference-s 7.42 --prompt "bottle"
-```
-
-Das Paket enthält `manifest.json` (Quelle, Roboter, Gelenknamen, Zeitbereich, Prompt, Referenzobjekt), `actions.parquet` (Gelenkaktionen und -stellungen vom Referenzzeitpunkt bis `--end-s`, standardmäßig bis zum Episodenende) sowie `reference/mask.png` und `reference/object.png` (Objekt auf Weiß, Eingabe für LPIPS). Mit `--with-frame` kommt der Referenzframe als JPEG dazu. Segmentiert wird mit demselben Code wie in der App, mit gesetztem `YOLOE_URL` auf dem Server; bei einer YOLOE-Konfidenz unter 0,25 warnt das Skript.
-
-Die App listet alle Pakete in `exports/` (oder `ACTION_PACKAGES_DIR`) unter **Aktionspaket**. **Paket laden** übernimmt Referenzobjekt, Referenzpose und Aktionsende; Suche und Ausführung brauchen danach weder Video noch Datensatz.
-
-## Pose suchen und Demonstrationsbewegung ausführen
-
-Der Bildabgleich ist in drei Stellen aufgeteilt: `backend.visual_matching` berechnet IoU, Schwerpunkt, scheinbare Größe und Perspektivabstand; `backend.pose_search.VisualMatchPolicy` entscheidet anhand dieser Werte über Fehlergröße, Bewegungsart, Bewertung und Treffer; `search_pose_visual` erzeugt die tatsächlichen XYZ-, radialen und Roll-Versuche. `MetricProviders` erlaubt den Austausch einzelner Bildmetriken bei unveränderten API-Feldern für die Webapp. Für Metriken mit anderen Feldnamen kann `feature_adapter` die Ergebnisse auf die fünf Suchmerkmale Schwerpunkt-X/-Y, logarithmische Größe, Perspektivabstand und Überlappung abbilden.
-
-Die aktive Suche `backend.pose_search.search_pose_visual` wertet Masken-IoU und normierte Schwerpunktdistanz für die Bildposition, LPIPS auf normierten Objektbildern für die Perspektive und das Verhältnis der Maskenflächen für die scheinbare Größe aus. Die App startet mit IoU ≥ 0,9, Schwerpunktdistanz ≤ 0,02, LPIPS ≤ 0,12 und `|log(Größenverhältnis)| ≤ 0,1`. IoU, LPIPS und Größenlimit lassen sich in der App anpassen.
-
-Berührt die Objektmaske den Bildrand nur auf höchstens 15 % ihrer sichtbaren Seitenlänge, darf diese Ansicht weiter für den Abgleich verwendet werden. Das gilt auch bei längerem Randkontakt, wenn IoU, Schwerpunkt, Größe und LPIPS bereits übereinstimmen. Bei stärkerem Randkontakt mit Bildfehler oder fehlender Startsegmentierung probiert die Suche innerhalb des normalen Zehn-Posen-Budgets bis zu sechs XYZ-Schritte von höchstens 4 mm, um das Objekt vollständig ins Bild zu bringen. Diese Proben bleiben innerhalb des eingestellten Suchradius. Wenn keine vollständig sichtbare Ansicht erreichbar ist, kann sie von der besten noch segmentierten Teilansicht aus weitersuchen; ein stark angeschnittenes Objekt allein bestätigt keinen Treffer.
-
-Die Suche vergleicht die Überschreitung von IoU-, Schwerpunkt-, Größen- und LPIPS-Grenze relativ zu deren jeweiligen Toleranzen. Der größte Fehler bestimmt die nächste Bewegungsart. Bei IoU-, Schwerpunkt- oder Größenfehler probiert sie XYZ-Bewegungen; deren Bewertung verwendet IoU, Schwerpunkt und Größe. Bei überwiegendem LPIPS-Fehler probiert sie Wrist-Roll, auch wenn die anderen Werte noch nicht vollständig passen. Falls frühere XYZ-Proben eine verlässliche Tiefenrichtung ergeben haben, kann sie außerdem kleine radiale Schritte auf der lokalen Ebene senkrecht dazu versuchen; diese bewertet sie nach **LPIPS, IoU, Schwerpunkt und Größe**. Nach einer Rollprobe wird der größte Fehler erneut bestimmt, sodass die Suche bei verschlechterter Maske zu XYZ zurückkehren kann. Objekt oder Szene sind dafür nicht fest im Code hinterlegt.
-
-Höchstens **10 unterschiedliche Posen** werden gemessen, jede höchstens **3 cm** von der Ursprungspose entfernt; XYZ-Versuche liegen mindestens 1 mm auseinander. Nach jeder Bewegung wartet die Suche 0,25 s. Bei einer **reinen Roll-Drehung** zählt für Bewertung und Treffer ausschließlich LPIPS; die anderen Werte können dabei abweichen. Auch dieser Treffer wird mit einem zweiten Frame anhand von LPIPS bestätigt. Bei einem radialen Versuch müssen LPIPS, IoU, Schwerpunkt und Größe passen. Die Webapp zeigt während der Suche das zuletzt ausgewertete Kamerabild und aktualisiert diese Werte nach jeder Messung. Andernfalls fährt der Adapter zur besten gemessenen Pose zurück. Die alte TuRBO-Funktion bleibt als unabhängiger Algorithmus im Modul, wird aber vom Suchbutton nicht aufgerufen.
-
-Die Perspektivphase verändert XYZ auf einer lokalen Tangentialebene und Wrist-Roll. Eine exakte 3D-Kreisbahn mit aktiver Pitch-/Yaw-Nachführung ist ohne Schätzung des Objektzentrums und kalibrierte Kamera noch nicht möglich. Ein Treffer samt Gelenkzustand bleibt im Backend für den separaten Button **Aktion ausführen** gespeichert. `start_s` und `end_s` wählen dann einen Abschnitt aus den aufgezeichneten Gelenkaktionen; zum Beispiel `8.67` bis `9.5` im realen Datensatz oder `1.0` bis `3.0` in der Gazebo-Aktionsdemo. Vor dem Senden wird die gesamte Bewegung **relativ zur gefundenen Endeffektorpose** mit IK neu geplant: `T_ziel = T_gefunden × inverse(T_demo_start) × T_demo_aktion`. Auch der Greifer folgt seiner Änderung gegenüber dem Demonstrationsstart. Unerreichbare Posen, große Gelenksprünge und Grenzüberschreitungen brechen die Planung ab, bevor ein Aktionsbefehl gesendet wird. Der Roboter muss noch an der gefundenen Pose und Gelenkstellung stehen; nach der Ausführung wird der Treffer verbraucht.
-
-Für die reale XYZ-Suche hält der Worker die gemessene Kameraausrichtung und den Rollwinkel vom Suchbeginn als festes IK-Ziel über alle Versuche und Nachkorrekturen. Die Zwischenschritte betragen höchstens 2 mm. Nach jedem Befehl wartet der Worker auf ruhige Gelenkmessungen, bevor er die Ausrichtung prüft oder den nächsten Schritt sendet. Geplante und gemessene Ausrichtung dürfen nach dem Einregeln höchstens 5° abweichen. Bei größerer Abweichung plant er von den tatsächlichen Gelenkwerten neu; unerreichbare Kandidaten werden verworfen. Während der Motorenbewegung kann die Orientierung kurzzeitig schwanken, weil die einzelnen Servos nicht als synchronisierte kartesische Bahn geregelt werden.
-
-Die Web-API trennt die Schritte über `POST /api/robot/search` (`threshold` für LPIPS, `min_iou`, `max_scale_error`) und `POST /api/robot/execute` (`end_s`). Eine segmentierte externe Bild- oder Videoreferenz darf für die Posensuche verwendet werden; die Aktionsausführung verlangt einen Demonstrationsframe mit Gelenkaktionen. Die mitgelieferte Gazebo-Aktionsdemo darf ausschließlich im Gazebo-Modus ausgeführt werden. Ein neues Referenzbild oder Trennen des Roboters verwirft den Treffer.
-
-`backend.so101_worker` verwendet LeRobots `SOFollower` für Motorbefehle und `RobotKinematics` für FK/IK am `gripper_frame_link`. Kartesische Schritte werden zunächst in 2-mm-Teilziele zerlegt; bei einer blockierten ersten Teilbewegung werden 1 mm und 0,5 mm geprüft. Jeder geplante Gelenkschritt und sein Zwischenpfad werden vor der Bewegung geprüft. Eine erreichbare Teilstrecke kann die Bildsuche anhand der tatsächlich gemessenen Pose bewerten. Stark angeschnittene Objektmasken werden ausschließlich für Sichtbarkeitsproben verwendet; wenn keine sichere Sicht hergestellt werden kann, stoppt die Suche ohne Treffer. Das ersetzt keine Kollisionsprüfung gegen Tisch, Spray und Umgebung. Der Abschnitt von 1,0 bis 3,0 s der Gazebo-Aktionsdemo wurde nach einem 1-cm-Objektversatz in der Simulation erfolgreich relativ ausgeführt. Der reale Abschnitt von 8,67 bis 9,5 s wurde bisher nur rechnerisch geprüft, nicht an Hardware ausgeführt. Die Beispielschwelle `0.12` ist für reale Bilder nur ein Platzhalter.
-
-Nach jedem XYZ-Zwischenschritt prüft der Worker die gemessene Werkzeugposition gegen die geplante Bewegungsrichtung. Bei mehr als 3 mm Querabweichung wartet er höchstens 0,8 s auf denselben Gelenkbefehl; bleibt die Abweichung bestehen, sendet er die gemessene Gelenkpose als Halteziel und stoppt die Suche mit einer Pfadfehlermeldung. Auch eine Sichtbarkeitsprobe, die ihr XYZ-Ziel um mehr als 5 mm verfehlt, beendet die Suche. So kann eine X-Korrektur nicht als Fortschritt gelten, wenn der reale Arm stattdessen nach unten sinkt.
-
-## Verwendung
-
-1. Links den **Episodenindex** wählen (Vorgabe `0`), **LeRobot-Video laden**, zur gewünschten Zeit springen oder die Startzeit eingeben und **Frame als Referenz übernehmen** klicken. Alternativ eine lokale Videodatei, eine direkte MP4-, WebM- oder MOV-URL oder einen Hugging-Face-Dataset-Dateilink mit `/blob/` unter **Video-URL → URL öffnen** laden. Hugging-Face-Dateilinks werden automatisch in Download-Links umgewandelt. URL-Videos werden für die Frame-Übernahme bis maximal 512 MiB pro Datei in `.model-cache/url-videos` zwischengespeichert; der Cache ist auf 2 GiB begrenzt. Lokale/private URL-Ziele und Weiterleitungen dorthin werden abgewiesen. Die Buttons **Video** und **Referenzbild** bleiben über der gemeinsamen Bildfläche sichtbar. Ein lokal ausgewähltes oder per URL geladenes Video wird anhand seines vollständigen Inhalts mit den bekannten LeRobot-Videodateien verglichen. Bei exakter Übereinstimmung werden Episode, Zeitbasis und Gelenkaktionen automatisch verknüpft; die App zeigt dies unter dem Video an.
-2. Rechts **Kamera** oder **Video** wählen. Bei Kamera den OpenCV-Index des SO-101-USB-Kamerafeeds eingeben (meist `0` oder `1`) und **Kamera verbinden** klicken. Alternativ `SO101_CAMERA_INDEX=1` vor dem Backend-Start setzen.
-3. Für einen Test ohne Kamera rechts **Video → Testvideo auswählen** klicken. Im einzigen Videoplayer zum gewünschten Startzeitpunkt springen (beim Spray etwa 8,7 s) und **Tracking mit YOLOE starten** klicken. Die grüne Maske erscheint direkt auf dem Video. Mit **+1 s** oder **Automatisch durchgehen** werden jeweils um eine Videosekunde versetzte Frames analysiert. Die automatische Verarbeitung lässt sich stoppen. Nach manuellem Spulen erneut **Tracking mit YOLOE starten** klicken.
-4. Als englische Objektbeschreibung für YOLOE `spray bottle` verwenden. Rechts kann **SAM 2.1 Tiny · 1 Frame/s** ein- und ausgeschaltet werden. Direkt unter dem SO-101-Bild stehen live Masken-IoU, Schwerpunktdistanz mit Δx/Δy, LPIPS und Größenähnlichkeit. Die Schwerpunktdistanz ist die euklidische Distanz der auf Bildbreite und Bildhöhe normierten Mittelpunkte; für XYZ- und radiale Treffer gelten höchstens 2 %. LPIPS vergleicht die größenbereinigten Objektbilder auf weißem Hintergrund; die Größenähnlichkeit nutzt die ursprünglichen Maskenflächen.
-5. Für die reale Ausführung oben neben der Objektbeschreibung den Follower-Port eingeben und **Verbinden** klicken. Nach Wahl eines Demonstrationsframes rechts **Referenzpose laden** klicken: Der Arm fährt die sechs aufgezeichneten Gelenkwerte in Schritten von höchstens 7 Einheiten an und wartet auf die gemessene Zwischenpose. Scheitert das Laden oder ein XYZ-Suchschritt, bleibt **Pose suchen** gesperrt, bis die Referenzpose erreicht wurde oder **Nach fehlgeschlagener Bewegung ausdrücklich ab aktueller Pose suchen** aktiviert wird. Die Auswahl muss nach jedem weiteren Bewegungsfehler erneut getroffen werden. XYZ-Wegpunkte beginnen bei 4 mm und werden nur bei blockierter Planung auf 2 oder 1 mm verkleinert; nach jedem gesendeten Schritt muss der gemessene Gelenkzustand bis auf 0,5° am Ziel liegen und ruhig sein. Die Suche stellt Roll und Greiferöffnung des Referenzframes ein. Nach einem Treffer separat **Aktion ausführen** klicken. Mit **Stoppen** wird eine laufende Bewegung nach dem gerade gesendeten Einzelschritt unterbrochen.
-
-Bewegungsdaten stehen lokal in `.runtime/motion-diagnostics.jsonl` und über `/api/robot/diagnostics` bereit. Das Protokoll enthält Soll-/Ist-Gelenke, die Pose des `gripper_frame_link` und Suchmesswerte. Eine reale Kamerapose wird nur ausgegeben, wenn `SO101_TOOL_TO_CAMERA` als gemessene starre 4×4-Transformation von `gripper_frame_link` zum optischen Kamerarahmen gesetzt ist (Kamera-`+Z` zeigt nach vorn). Dann begrenzt die XYZ-IK die Abweichung dieser Blickrichtung auf 5°; Drehung um die Blickachse wird im Bildvergleich bewertet. Ohne diese Kalibrierung bleibt die volle Werkzeugausrichtung die konservative Näherung. Die Transformation gilt nur bei einer starren Kamera am Greifer; sitzt die Kamera vor dem Rollgelenk, muss ihr eigenes Kettenglied in der Kinematik modelliert werden. Die Standard-URDF enthält die konkrete Montage einer realen Wrist-Kamera nicht.
-
-Bei eingeschaltetem SAM 2 wird höchstens ein Frame pro Sekunde an das Modell gegeben. Die Kamera wird fortlaufend ausgelesen, damit der neueste Frame verwendet wird. Beim Testvideo wird genau eine Videosekunde weitergesprungen, sobald der vorherige Frame verarbeitet ist. Wenn die Modellrechnung länger als eine Sekunde dauert, sinkt die tatsächliche Verarbeitungsrate. Die erste Erkennung und das Laden der Modelle dauern länger. Der Tracking-Zustand wird beim Kamerawechsel, Pausieren, Auswählen eines neuen Testvideos und Wechsel des Objektprompts zurückgesetzt. SAM 2 und LPIPS verwenden auf dem Mac Metal/MPS, sofern PyTorch es bereitstellt, sonst die CPU.
-
-YOLOE Nano segmentierte den Spray im gespeicherten Zielbild bei 8,67 s korrekt; der vorherige Vordergrundsegmentierer wählte die Tischkante. Bei mehreren gleich benannten Objekten nimmt die App derzeit die Erkennung mit der höchsten Konfidenz. Bei sehr naher Ansicht kann auch YOLOE das Objekt verlieren. SAM 2 benötigt eine zuverlässige Startmaske und kann bei großen Bewegungen zwischen den verarbeiteten Frames oder längerer Verdeckung driften. Vor einer Regelung sollten die Masken und die LPIPS-Werte bei kleinen Kamerabewegungen geprüft werden. Das Größenverhältnis ist nur bei gleichem Objekt, gleicher Kamera und ähnlicher Ansicht ein Näherungswert für den Tiefenfehler.
-
-### Test am vorhandenen Video
-
-```bash
-PYTHONPATH=. .app-venv/bin/python -m backend.evaluate_sam2
-```
-
-Der Test nimmt Frame 260 bei 8,67 s als Start und danach einen Frame pro Sekunde bis etwa 35 s. Er schreibt `reference_images/sam2_1fps_contact_sheet.jpg` und `reference_images/sam2_1fps_metrics.csv`. Auf einem Apple M4 wurde der sichtbare Spray auch nach dem Ausfall der YOLOE-Erkennung bei etwa 12 s weiter segmentiert. Die 26 Folgeframes brauchten auf MPS 0,54–1,26 s pro Frame (Median 1,16 s); ein fester 1-Hz-Takt wurde damit nicht durchgehend erreicht. Die Flächenkurve ist nur ein Messsignal, kein verlässlicher Nachweis für einen gelungenen Griff.
-
-Die ursprünglichen Port-, Kalibrierungs-, Aufnahme- und Segmentierungsnotizen stehen in [Labor- und Projektnotizen](docs/lab-notes.md).
+- [LeRobot](https://github.com/huggingface/lerobot): datasets, the SO-101 driver and kinematics
+- [Ultralytics YOLOE](https://docs.ultralytics.com/models/yoloe/): open-vocabulary and visual-prompt segmentation
+- [SAM 2](https://github.com/facebookresearch/sam2): mask tracking
+- [LPIPS](https://github.com/richzhang/PerceptualSimilarity): perceptual similarity
+- [SO-ARM100 / SO-101](https://github.com/TheRobotStudio/SO-ARM100) and [XLeRobot](https://github.com/Vector-Wangel/XLeRobot): hardware
+- [ROS Physical AI demos](https://github.com/ros-physical-ai/demos) and [so101_ros2](https://github.com/dhruvilmahidhariya/so101_ros2): simulation assets and camera mounting

@@ -11,3 +11,5 @@ sim/generated/
 tele-test/
 .DS_Store
 examples/
+.env
+exports/

@@ -17,12 +17,12 @@ import cv2
 import numpy as np
 import polars as pl
 
-from backend.so101_bridge import SO101Bridge
-
+from backend.config import GAZEBO_BRIDGE_URL
+from backend.robots.so101.bridge import SO101Bridge
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "examples/gazebo_action_demo"
-BRIDGE = "http://127.0.0.1:8765"
+BRIDGE = GAZEBO_BRIDGE_URL
 
 
 def target_at(start: np.ndarray, seconds: float) -> np.ndarray:
@@ -53,11 +53,11 @@ def main() -> None:
     expected_start = np.array([0.0, 0.0, 0.0, np.degrees(0.65), 0.0])
     if np.max(np.abs(start[:5] - expected_start)) > 3:
         robot.close()
-        raise RuntimeError("Gazebo-Arm vor der Aufnahme zunächst neutral stellen")
+        raise RuntimeError("Move the Gazebo arm to neutral before recording")
     writer = cv2.VideoWriter(str(raw_video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (640, 480))
     if not writer.isOpened():
         robot.close()
-        raise RuntimeError("Gazebo-VideoWriter konnte nicht geöffnet werden")
+        raise RuntimeError("Could not open the Gazebo VideoWriter")
     actions: list[list[float]] = []
     observations: list[list[float]] = []
     frame_at_1s: np.ndarray | None = None
@@ -70,7 +70,7 @@ def main() -> None:
             with urlopen(BRIDGE + "/frame", timeout=10) as response:
                 frame = cv2.imdecode(np.frombuffer(response.read(), np.uint8), cv2.IMREAD_COLOR)
             if frame is None or frame.shape[:2] != (480, 640):
-                raise RuntimeError("Gazebo-Kamerabild fehlt während der Aufnahme")
+                raise RuntimeError("Gazebo camera image missing during recording")
             writer.write(frame)
             if index == 10:
                 frame_at_1s = frame.copy()
@@ -84,7 +84,7 @@ def main() -> None:
         finally:
             robot.close()
     if frame_at_1s is None:
-        raise RuntimeError("Referenzframe fehlt")
+        raise RuntimeError("Reference frame missing")
     cv2.imwrite(str(OUTPUT / "reference_frame_1s.png"), frame_at_1s)
     pl.DataFrame({
         "episode_index": [0] * len(actions),

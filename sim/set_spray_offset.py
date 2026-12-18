@@ -16,7 +16,7 @@ def main() -> None:
     parser.add_argument("--cm", type=float, default=2.0, help="Lateral offset from the reference pose in cm")
     args = parser.parse_args()
     if not -3.0 <= args.cm <= 3.0:
-        parser.error("Offset muss innerhalb von ±3 cm liegen")
+        parser.error("Offset must be within ±3 cm")
     request = f'name: "spray" position: {{x: 0.50 y: {args.cm / 100:.4f} z: 0.81}} orientation: {{w: 1}}'
     result = subprocess.run([
         "gz", "service", "-s", "/world/oneshot/set_pose",
@@ -24,7 +24,7 @@ def main() -> None:
         "--timeout", "10000", "--req", request,
     ], capture_output=True, text=True, check=True)
     if "data: true" not in result.stdout:
-        raise RuntimeError(f"Gazebo hat die Objektpose nicht übernommen: {result.stdout} {result.stderr}")
+        raise RuntimeError(f"Gazebo did not apply the object pose: {result.stdout} {result.stderr}")
     print(f"Spray: (0.50, {args.cm / 100:.4f}, 0.81) m")
 
 

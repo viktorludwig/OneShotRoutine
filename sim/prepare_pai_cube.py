@@ -30,7 +30,7 @@ def prepare_cube() -> Path:
     cameras = demo / "urdf/cameras.xacro"
     for path in (main, macro, control, cameras):
         if not path.is_file():
-            raise FileNotFoundError(f"ROS Physical AI Quelldatei fehlt: {path}")
+            raise FileNotFoundError(f"ROS Physical AI source file missing: {path}")
 
     with tempfile.TemporaryDirectory() as folder:
         patched = Path(folder) / "so_arm_gz.urdf.xacro"
@@ -56,11 +56,11 @@ def prepare_cube() -> Path:
             mesh.set("filename", (arm / filename[len(prefix):]).absolute().as_uri())
     wrist_topic = robot.find("./gazebo/sensor[@name='wrist_camera']/topic")
     if wrist_topic is None:
-        raise RuntimeError("Wrist-Kameratopic fehlt")
+        raise RuntimeError("Wrist camera topic missing")
     wrist_topic.text = "/so101/wrist/image_raw"
     wrist_origin = robot.find("./joint[@name='wrist_camera_joint']/origin")
     if wrist_origin is None:
-        raise RuntimeError("Wrist-Kameramontage fehlt")
+        raise RuntimeError("Wrist camera mount missing")
     # Keep the published wrist-camera extrinsics. A visual fit must never
     # silently change the camera-to-gripper geometry used by the action.
     wrist_origin.set("xyz", "0.0 0.065 -0.03")
@@ -73,14 +73,14 @@ def prepare_cube() -> Path:
     for name, degrees in zip(JOINTS, row["observation.state"]):
         control_joint = robot.find(f"./ros2_control/joint[@name='{name}_joint']")
         if control_joint is None:
-            raise RuntimeError(f"Initialwert für {name} fehlt")
+            raise RuntimeError(f"Initial value for {name} missing")
         value = str(math.radians(float(degrees)))
         initial = control_joint.find("./param[@name='initial_position']")
         if initial is not None:
             initial.text = value
         state = control_joint.find("./state_interface[@name='position']")
         if state is None:
-            raise RuntimeError(f"Position-State für {name} fehlt")
+            raise RuntimeError(f"Position state for {name} missing")
         param = state.find("./param[@name='initial_value']")
         if param is None:
             param = ET.SubElement(state, "param", {"name": "initial_value"})
@@ -107,7 +107,7 @@ def prepare_world(cube_offset_m: float = 0.02) -> Path:
         raise RuntimeError("Small cube pose is missing")
     pose = [float(value) for value in (cube_pose.text or "").split()]
     if len(pose) != 6 or not all(math.isfinite(value) for value in pose):
-        raise ValueError("cube_small benötigt eine gültige SDF-Pose mit sechs Zahlen")
+        raise ValueError("cube_small needs a valid SDF pose with six numbers")
     pose[0] += cube_offset_m
     cube_pose.text = " ".join(f"{value:.6f}" for value in pose)
     world.insert(0, ET.Element("plugin", {

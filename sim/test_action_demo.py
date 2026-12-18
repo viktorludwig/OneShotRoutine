@@ -1,4 +1,4 @@
-"""Run the bounded pose search and relative replay against the Gazebo demo.
+"""Run the staged pose search and relative replay against the Gazebo demo.
 
 Run with the spray shifted 2 cm sideways from its recording position:
     .app-venv/bin/python -m sim.test_action_demo
@@ -17,22 +17,22 @@ from urllib.request import urlopen
 import cv2
 import numpy as np
 
-from backend.app import analyze, comparison_metrics, gazebo_spray_mask
-from backend.pose_search import search_pose_visual
-from backend.robot_workflow import execute_demo_segment
-from backend.so101_bridge import SO101Bridge
-
+from backend.config import GAZEBO_BRIDGE_URL
+from backend.robots.so101.bridge import SO101Bridge
+from backend.vision.analysis import analyze, comparison_metrics
+from backend.vision.segmentation import gazebo_spray_mask
+from backend.workflow import execute_demo_segment, find_matching_pose
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples/gazebo_action_demo"
-BRIDGE = "http://127.0.0.1:8765"
+BRIDGE = GAZEBO_BRIDGE_URL
 
 
 def frame() -> np.ndarray:
     with urlopen(BRIDGE + "/frame", timeout=20) as response:
         decoded = cv2.imdecode(np.frombuffer(response.read(), np.uint8), cv2.IMREAD_COLOR)
     if decoded is None:
-        raise RuntimeError("Gazebo-Kamerabild fehlt")
+        raise RuntimeError("Gazebo camera image missing")
     return decoded
 
 
@@ -42,9 +42,9 @@ def main() -> None:
     ok, reference_frame = capture.read()
     capture.release()
     if not ok:
-        raise RuntimeError("Gazebo-Demovideo fehlt")
+        raise RuntimeError("Gazebo demo video missing")
     reference = analyze(reference_frame, True, "red cylinder", gazebo_spray_mask(reference_frame),
-                        None, "Gazebo-Rotmaske")
+                        None, "Gazebo · red mask")
     robot = SO101Bridge()
     robot.connect("", "follower", gazebo_url=BRIDGE)
     demo_start = np.asarray(json.loads((DEMO / "recording.json").read_text())["start_joints"], dtype=float)
@@ -54,7 +54,6 @@ def main() -> None:
         robot.send_action(tuple(float(v) for v in current + (demo_start - current) * step / steps))
         time.sleep(0.2)
     time.sleep(0.7)
-    origin = robot.end_effector_position_m()
     cv2.imwrite(str(DEMO / "shifted_2cm.png"), frame())
     samples: list[dict] = []
     stop_samples = threading.Event()
@@ -62,7 +61,7 @@ def main() -> None:
 
     def measure() -> dict:
         live = frame()
-        result = analyze(live, True, "red cylinder", gazebo_spray_mask(live), None, "Gazebo-Rotmaske")
+        result = analyze(live, True, "red cylinder", gazebo_spray_mask(live), None, "Gazebo · red mask")
         metrics = comparison_metrics(reference, result)
         print("search", metrics, flush=True)
         return metrics
@@ -81,13 +80,11 @@ def main() -> None:
             time.sleep(0.04)
 
     try:
-        search = search_pose_visual(origin, robot.move_to_position_m, measure, 0.12,
-                                    min_iou=0.75, read_position=robot.end_effector_position_m,
-                                    settle_s=1.0, seed=2)
+        search = find_matching_pose(robot, measure, 0.12, min_iou=0.75)
         report["search"] = {"matched": search.matched, "measured_poses": len(search.trials),
                             "initial": search.trials[0].metrics, "best": search.best.metrics}
         if not search.matched:
-            raise RuntimeError("Keine passende Pose für die Aktionsausführung gefunden")
+            raise RuntimeError("No matching pose found for the action execution")
         matched_pose = robot.end_effector_position_m()
         report["matched_pose_m"] = matched_pose
         sampler = threading.Thread(target=sample_joints, daemon=True)
