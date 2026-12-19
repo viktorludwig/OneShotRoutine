@@ -48,10 +48,9 @@ flowchart LR
 - **Open-vocabulary object selection**: describe the object in words, or draw a box around it when words fail (transparent lids, unusual parts). From then on, [YOLOE](https://docs.ultralytics.com/models/yoloe/) finds it by its appearance (a visual embedding), not by the text.
 - **Visual pose search**: visual servoing with a staged search that compares the live view with the reference frame. It uses mask position, size, outline shape, image rotation, overlap (IoU) and perceptual similarity (LPIPS).
 - **Relative replay**: the motion is re-planned with inverse kinematics around the pose where the object was found. Every step is checked for joint limits, joint jumps and self-collisions before the first command is sent.
-- **Pick and place**: two marks in the export say how long the arm follows the found object and from when it returns to the place of the demonstration.
 - **Portable action packages**: export one action with its reference frame and search limits as a small folder. Search and replay need neither the video nor the dataset.
 - **Two-arm support** for [XLeRobot](https://github.com/Vector-Wangel/XLeRobot): it detects which arms move in a recording and searches with the right wrist camera.
-- **Browser UI**: live mask overlay, search criteria with limits, an export dialog with a timeline, and a status bar that explains every disabled button.
+- **Browser UI**: UI to export Routines from recordings and for debugging
 - **Gazebo mode**: a simulated SO-101 with a wrist camera for testing without hardware.
 - **Diagnostics**: every joint command, measurement and search decision goes to a JSON Lines log.
 
@@ -209,7 +208,6 @@ Relative paths count from the repository root.
 
 OneShotRoutine can drive a simulated SO-101 in Gazebo Harmonic with ROS 2 Jazzy. A small gateway (`backend/robots/so101/gazebo_gateway.py`) forwards joint states, trajectory commands and the wrist camera image. Two example worlds are included:
 
-- a spray bottle scene,
 - a cube scene based on the [ROS Physical AI demos](https://github.com/ros-physical-ai/demos).
 
 Setup for Ubuntu and macOS is described in [docs/simulation.md](docs/simulation.md).
