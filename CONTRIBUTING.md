@@ -26,12 +26,10 @@ Some tests in `test_robot_api.py` and `test_vision_api.py` read recorded data an
 ## Guidelines
 
 - **Keep it general.** OneShotRoutine should work for many different objects and tasks. Avoid rules or constants tuned to one demonstration. Derive thresholds from the demonstration or the measurements where possible. Where a constant is needed, name it and explain where its value comes from.
-- **English only.** UI text, log messages, error messages and documentation are in English.
 - **Explain the why.** A short comment that records the observation behind a decision helps the next reader more than one that restates the code. For example: what happened in a logged run, and what changed after the fix. Add the dated entry to [docs/experiment-log.md](docs/experiment-log.md).
 - **Named values.** Motion limits and step sizes live in `backend/robots/so101/constants.py`; search defaults in `SearchLimits`.
 - **Typed errors.** Raise the error types from `backend/errors.py` and decide by type, never by message text.
 - **Test what you change.** The search and the replay planner have simulated arms in `backend/tests/`, so most behaviour can be tested without hardware.
-- **Safety first.** Changes that move the arm must not send a command before the whole motion has been checked. Never weaken a limit or a check to make a test pass.
 
 ## Pull requests
 
