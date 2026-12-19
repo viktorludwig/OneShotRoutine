@@ -1,15 +1,14 @@
 <div align="center">
 
-# OneShotRoutine
+# 🎯 OneShotRoutine
 
 **Teach a robot arm a task once. It finds the object again with its wrist camera and repeats the motion from there.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Robot: SO-101](https://img.shields.io/badge/robot-SO--101%20%7C%20XLeRobot-orange)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Node.js 20+](https://img.shields.io/badge/node-20%2B-339933?logo=node.js&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi&logoColor=white)
 ![React](https://img.shields.io/badge/frontend-React%2019-61DAFB?logo=react&logoColor=black)
-![Robot: SO-101](https://img.shields.io/badge/robot-SO--101%20%7C%20XLeRobot-orange)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 </div>
 
@@ -25,45 +24,36 @@ flowchart LR
     D --> E[Relative replay<br/>IK-planned, collision-checked]
 ```
 
-## Contents
-
-- [Features](#features)
-- [Hardware](#hardware)
-- [Quick start](#quick-start)
-- [Usage](#usage)
-- [How it works](#how-it-works)
-- [Configuration](#configuration)
-- [Simulation](#simulation)
-- [Project structure](#project-structure)
-- [Development](#development)
-- [Safety](#safety)
-- [Limitations](#limitations)
-- [Contributing](#contributing)
-- [License](#license)
-- [Acknowledgements](#acknowledgements)
-
 ## Features
 
-- **One-shot**: a single demonstration is the whole training set.
-- **Open-vocabulary object selection**: describe the object in words, or draw a box around it when words fail (transparent lids, unusual parts). From then on, [YOLOE](https://docs.ultralytics.com/models/yoloe/) finds it by its appearance (a visual embedding), not by the text.
-- **Visual pose search**: visual servoing with a staged search that compares the live view with the reference frame. It uses mask position, size, outline shape, image rotation, overlap (IoU) and perceptual similarity (LPIPS).
-- **Relative replay**: the motion is re-planned with inverse kinematics around the pose where the object was found. Every step is checked for joint limits, joint jumps and self-collisions before the first command is sent.
-- **Portable action packages**: export one action with its reference frame and search limits as a small folder. Search and replay need neither the video nor the dataset.
-- **Two-arm support** for [XLeRobot](https://github.com/Vector-Wangel/XLeRobot): it detects which arms move in a recording and searches with the right wrist camera.
-- **Browser UI**: UI to export Routines from recordings and for debugging
-- **Gazebo mode**: a simulated SO-101 with a wrist camera for testing without hardware.
-- **Diagnostics**: every joint command, measurement and search decision goes to a JSON Lines log.
+🎯 **One-shot**: a single demonstration is the whole training set.
+
+🏷️ **Open-vocabulary object selection**: describe the object in words, or draw a box around it when words fail (transparent lids, unusual parts). From then on, [YOLOE](https://docs.ultralytics.com/models/yoloe/) finds it by its appearance (a visual embedding), not by the text.
+
+👁️ **Visual pose search**: visual servoing with a staged search that compares the live view with the reference frame. It uses mask position, size, outline shape, image rotation, overlap (IoU) and perceptual similarity (LPIPS).
+
+🔁 **Relative replay**: the motion is re-planned with inverse kinematics around the pose where the object was found. Every step is checked for joint limits, joint jumps and self-collisions before the first command is sent.
+
+📦 **Portable action packages**: export one action with its reference frame and search limits as a small folder. Search and replay need neither the video nor the dataset.
+
+🦾 **Two-arm support** for [XLeRobot](https://github.com/Vector-Wangel/XLeRobot): it detects which arms move in a recording and searches with the right wrist camera.
+
+🌐 **Browser UI**: UI to export Routines from recordings and for debugging
+
+🧪 **Gazebo mode**: a simulated SO-101 with a wrist camera for testing without hardware.
+
+📊 **Diagnostics**: every joint command, measurement and search decision goes to a JSON Lines log.
 
 ## Hardware
 
-| | Tested with |
-|---|---|
-| Arm | [SO-101](https://github.com/TheRobotStudio/SO-ARM100) follower (single arm) or XLeRobot (two SO-101 arms) |
-| Camera | USB wrist camera on the gripper, 640×480 |
-| Computer | Raspberry Pi 5 (4 GB, CPU only), macOS on Apple Silicon |
-| Demonstrations | LeRobot datasets recorded with a leader arm |
+|                | Tested with                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------------------------- |
+| Arm            | [SO-101](https://github.com/TheRobotStudio/SO-ARM100) follower (single arm) or XLeRobot (two SO-101 arms) |
+| Camera         | USB wrist camera on the gripper, 640×480                                                                  |
+| Computer       | Raspberry Pi 5 (4 GB, CPU only), macOS on Apple Silicon                                                   |
+| Demonstrations | LeRobot datasets recorded with a leader arm                                                               |
 
-A GPU is not required. On the Raspberry Pi, a YOLOE frame takes about 1.3 s. YOLOE can optionally run on another machine (see [`YOLOE_URL`](#configuration)).
+A GPU is not required. On the Raspberry Pi, a YOLOE frame takes about 1.3 s. YOLOE can optionally run on another machine (see [`YOLOE_URL`](docs/configuration.md)).
 
 ## Quick start
 
@@ -104,12 +94,12 @@ Install it into `.app-venv`, or into a separate environment that you point to wi
 > [!NOTE]
 > Model weights are downloaded on first use into `.model-cache/`:
 >
-> | Model | Size |
-> |---|---|
-> | YOLOE 26s | ~30 MB |
-> | Text encoder | ~242 MB |
-> | LPIPS SqueezeNet | small |
-> | SAM 2.1 Tiny | ~149 MB, optional |
+> | Model            | Size              |
+> | ---------------- | ----------------- |
+> | YOLOE 26s        | ~30 MB            |
+> | Text encoder     | ~242 MB           |
+> | LPIPS SqueezeNet | small             |
+> | SAM 2.1 Tiny     | ~149 MB, optional |
 >
 > The SO-101 URDF comes from [`lerobot/robot-urdfs`](https://huggingface.co/datasets/lerobot/robot-urdfs).
 
@@ -153,64 +143,32 @@ Packages are written to `exports/<name>` and appear under **Action package**. Se
 
 ## How it works
 
-1. **Segmentation.** YOLOE segments the object in every frame using a visual prompt embedding computed from the reference mask. With a GPU, SAM 2.1 Tiny can fill in frames where YOLOE misses the object. Each measurement is the median of three frames.
-2. **Comparison** (`backend/vision/visual_matching.py`). The live mask is compared with the reference mask:
-
-   | Metric | What it measures |
-   |---|---|
-   | Centroid offset | Where the object sits in the image, relative to its place in the reference frame (not the image centre) |
-   | Size ratio | Apparent size, from the mask area |
-   | Mask IoU | Overlap of the masks as they lie |
-   | Shape IoU and image rotation | Outline similarity with position, size and rotation taken out |
-   | LPIPS | Perceptual distance of the size-normalised object crops |
-
-3. **Staged search** (`backend/search/staged_search.py`). It repeats cycles of three stages:
-   - **Focus and depth**: visual servoing on the image Jacobian. Step sizes and object distance are learned online.
-   - **Perspective**: an orbit up and down around the estimated object centre.
-   - **Turn**: the wrist turns by the measured image rotation, only when position and outline already fit.
-
-   A view within all limits is confirmed by repeated measurements, allowing for their measured noise. Without a match, the arm returns to the best measured pose.
-4. **Relative replay** (`backend/robots/so101/replay_planning.py`). Every recorded action is transformed to `T_target = T_found · T_demo_start⁻¹ · T_demo_action` and re-solved with IK. A beam planner keeps several IK solutions per frame and picks a continuous, collision-free path. Joint-limit or reachability problems stop the replay before the first command.
-
-Details, design decisions and the measurements behind the defaults are in [docs/how-it-works.md](docs/how-it-works.md).
+YOLOE segments the object in the live wrist-camera view and compares it with the reference frame: position, size, outline, rotation and perceptual similarity. A staged search moves the arm until the view matches, then the recorded motion is re-planned with inverse kinematics relative to the found pose and checked before the first command. Details, design decisions and the measurements behind the defaults are in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Configuration
 
 All ports, URLs and device paths live in a `.env` file in the repository root. Copy [`.env.example`](.env.example), which lists every setting with its default. Variables set in the shell take precedence, and empty values mean "use the default". Backend, robot worker, Gazebo gateway, scripts and the frontend dev server all read the same file.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `BACKEND_URL` | `http://127.0.0.1:8000` | Where the frontend dev server forwards `/api`; must match the uvicorn `--host`/`--port` |
-| `FRONTEND_HOST` / `FRONTEND_PORT` | `127.0.0.1` / `5173` | Frontend dev server; `0.0.0.0` makes it reachable on the network |
-| `FRONTEND_ORIGINS` | `http://localhost:5173,…` | Browser origins allowed to call the backend directly |
-| `SO101_FOLLOWER_PORT` | last used | Serial port of a single SO-101 follower |
-| `XLEROBOT_LEFT_PORT` / `_RIGHT_PORT` / `_LEADER_PORT` | `/dev/arm_left` / `/dev/arm_right` / `/dev/arm_leader` | XLeRobot device links |
-| `XLEROBOT_LEFT_ID` / `_RIGHT_ID` / `_LEADER_ID` | `follower_left` / `follower` / `leader` | LeRobot calibration ids |
-| `LEROBOT_PYTHON` | auto | Python interpreter with LeRobot installed, used for the robot worker |
-| `CAMERA_LINK_PREFIX` | `/dev/camera_` | Named udev links of the wrist cameras, e.g. `/dev/camera_right` |
-| `SO101_CAMERA_INDEX` / `SO101_CAMERA_DEVICE` | `0` / – | OpenCV index or camera link name of the wrist camera |
-| `SO101_CAMERA_WIDTH` / `SO101_CAMERA_HEIGHT` | `640` / `480` | Camera resolution; must match the recording's aspect ratio |
-| `SO101_TOOL_TO_CAMERA` | – | Measured 4×4 transform from `gripper_frame_link` to the camera's optical frame (JSON) |
-| `SO101_RELATIVE_PLACE` | off | `1`: replay the whole motion relative to the object, including the put-down |
-| `SO101_REPLAY_SOURCE` | `follower` | `leader`: replay the leader's poses with the sag correction instead of the follower's path plus the leader's lead |
-| `YOLOE_MODEL` | `yoloe-26s-seg` | YOLOE weights, e.g. `yoloe-26n-seg` (faster, less accurate) |
-| `YOLOE_URL` | – | Run YOLOE on a server instead of locally (`POST /predict`, text prompts only) |
-| `SAM2_FALLBACK` | `auto` | `auto`: SAM 2 only with a GPU (MPS/CUDA); `on`/`off` forces it |
-| `HF_LEROBOT_HOME` | `~/.cache/huggingface/lerobot` | LeRobot recording folder |
-| `LEROBOT_DATASET_DIR` / `LEROBOT_DATASET_KEY` | – | Optional default dataset and its name in the list |
-| `LEROBOT_DATASET_ROOTS` | – | Additional dataset folders (`:`-separated) |
-| `ACTION_PACKAGES_DIR` | `exports` | Where action packages are stored |
-| `GAZEBO_BRIDGE_URL` | `http://127.0.0.1:8765` | Gazebo gateway address; the gateway listens on its port |
+The web app starts without any setting. To move a real arm, set the values that depend on your hardware; everything else is optional.
 
-Relative paths count from the repository root.
+### Required for a real arm
+
+| Variable                                              | Default                                                | Purpose                                                                                                    |
+| ----------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `SO101_FOLLOWER_PORT`                                 | last used                                              | Serial port of a single SO-101 follower. Needed on the first connect unless you enter the port in the app  |
+| `SO101_CAMERA_INDEX` / `SO101_CAMERA_DEVICE`          | `0` / –                                                | OpenCV index or camera link name of the wrist camera; set one of them if the wrist camera is not index `0` |
+| `XLEROBOT_LEFT_PORT` / `_RIGHT_PORT` / `_LEADER_PORT` | `/dev/arm_left` / `/dev/arm_right` / `/dev/arm_leader` | XLeRobot only: device links of the arms, if yours differ                                                   |
+| `XLEROBOT_LEFT_ID` / `_RIGHT_ID` / `_LEADER_ID`       | `follower_left` / `follower` / `leader`                | XLeRobot only: LeRobot calibration ids; must match your calibration                                        |
+
+In Gazebo mode none of these are needed.
+
+### Optional
+
+All other settings (web app addresses, camera resolution, replay mode, YOLOE model and server, dataset folders and more) have working defaults. They are listed in [docs/configuration.md](docs/configuration.md).
 
 ## Simulation
 
-OneShotRoutine can drive a simulated SO-101 in Gazebo Harmonic with ROS 2 Jazzy. A small gateway (`backend/robots/so101/gazebo_gateway.py`) forwards joint states, trajectory commands and the wrist camera image. Two example worlds are included:
-
-- a cube scene based on the [ROS Physical AI demos](https://github.com/ros-physical-ai/demos).
-
-Setup for Ubuntu and macOS is described in [docs/simulation.md](docs/simulation.md).
+OneShotRoutine can drive a simulated SO-101 with a wrist camera in Gazebo Harmonic with ROS 2 Jazzy, using the same search and replay code as on hardware. Setup for Ubuntu and macOS and the example worlds are described in [docs/simulation.md](docs/simulation.md).
 
 ## Project structure
 
@@ -262,17 +220,10 @@ Motion and search diagnostics are written to `.runtime/motion-diagnostics.jsonl`
 - **Speed:** on a Raspberry Pi a measurement takes several seconds, so a search takes one to a few minutes.
 - **LPIPS:** sensitive to lighting and background changes. Adjust its limit per task.
 - **Objects at the image edge:** the size estimate is less accurate when the object is cut off by the edge.
-- **Two arms:** they may take turns in a recording, but must not move at the same time. Only the searching arm is aligned visually.
 
 ## Contributing
 
 Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Bug reports with a short description and the relevant lines from `.runtime/motion-diagnostics.jsonl` help most.
-
-## License
-
-OneShotRoutine is licensed under the [Apache License 2.0](LICENSE).
-
-Third-party components keep their own licenses. In particular, [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOE) is licensed under AGPL-3.0. Check whether that affects how you distribute or deploy a system built on OneShotRoutine.
 
 ## Acknowledgements
 
